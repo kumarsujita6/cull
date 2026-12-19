@@ -25,3 +25,10 @@ flutter test
 - Confirm `flutter analyze --fatal-warnings` reports `No issues found!`.
 - Confirm `flutter test` passes 100%.
 - Never commit keystores (`*.jks`, `*.keystore`), `android/key.properties`, or secrets.
+
+## Releases (Zero-Tag Auto-Release)
+
+No manual `git tag` step is required:
+
+- Pushes to `main` without changing `version:` in `pubspec.yaml` run CI checks and upload build artifacts only.
+- To cut a release, bump `version:` in `pubspec.yaml`, add a matching `## [X.Y.Z] - YYYY-MM-DD — Subtitle` entry to `CHANGELOG.md`, and push to `main`. GitHub Actions automatically tags `vX.Y.Z` and publishes the signed release in one run.

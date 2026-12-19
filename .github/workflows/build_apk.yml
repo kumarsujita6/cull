@@ -4,13 +4,17 @@ on:
   push:
     branches:
       - main
-    tags:
-      - 'v*'
   pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
   contents: write
+
+concurrency:
+  group: cull-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build:
@@ -22,6 +26,57 @@ jobs:
         uses: actions/checkout@v5
         with:
           fetch-depth: 0
+
+      - name: Detect Version & Release Status
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+        run: |
+          set -euo pipefail
+
+          VERSION_LINE="$(python3 - <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          text = Path("pubspec.yaml").read_text(encoding="utf-8")
+          match = re.search(
+              r"^version:\s*([0-9]+\.[0-9]+\.[0-9]+)(?:\+([0-9]+))?\s*$",
+              text,
+              re.MULTILINE,
+          )
+          if not match:
+              print("ERROR: Could not parse semver version from pubspec.yaml", file=sys.stderr)
+              sys.exit(1)
+          print(match.group(1), match.group(2) or "1")
+          PY
+          )"
+          read -r APP_VERSION BUILD_NUMBER <<< "$VERSION_LINE"
+
+          RELEASE_TAG="v${APP_VERSION}"
+          echo "Detected pubspec version: ${APP_VERSION}+${BUILD_NUMBER} (tag: ${RELEASE_TAG})"
+
+          SHOULD_RELEASE="false"
+          if [[ ("$EVENT_NAME" == "push" && "$GITHUB_REF" == "refs/heads/main") || "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+              echo "Release ${RELEASE_TAG} already exists. Building CI artifact only — bump version in pubspec.yaml to publish a new release."
+              SHOULD_RELEASE="false"
+            else
+              echo "Release ${RELEASE_TAG} does not exist yet. Will auto-tag and publish after signed release build succeeds."
+              SHOULD_RELEASE="true"
+            fi
+          else
+            echo "Event '${EVENT_NAME}' on '${GITHUB_REF}' does not publish releases."
+          fi
+
+          {
+            echo "app_version=${APP_VERSION}"
+            echo "build_number=${BUILD_NUMBER}"
+            echo "release_tag=${RELEASE_TAG}"
+            echo "should_release=${SHOULD_RELEASE}"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Setup Java 17 (Temurin)
         uses: actions/setup-java@v5
@@ -45,7 +100,9 @@ jobs:
         run: flutter test
 
       - name: Build Android APKs
+        id: build
         env:
+          RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
@@ -74,15 +131,19 @@ jobs:
 
             echo "Building split-per-abi release APKs..."
             flutter build apk --release --split-per-abi
-            cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk dist/cull-arm64-v8a-release.apk
+            cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist/cull-${RELEASE_TAG}-arm64-v8a-release.apk"
 
             echo "Building universal release APK..."
             flutter build apk --release
-            cp build/app/outputs/flutter-apk/app-release.apk dist/cull-universal-release.apk
+            cp build/app/outputs/flutter-apk/app-release.apk "dist/cull-${RELEASE_TAG}-universal-release.apk"
+
+            echo "is_signed_release=true" >> "$GITHUB_OUTPUT"
           else
-            echo "::notice::Signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD) are not all set. Building debug APK."
+            echo "::notice::Signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD) are not all set. Building debug APK (will not publish a GitHub Release)."
             flutter build apk --debug
-            cp build/app/outputs/flutter-apk/app-debug.apk dist/cull-debug.apk
+            cp build/app/outputs/flutter-apk/app-debug.apk "dist/cull-${RELEASE_TAG}-debug.apk"
+
+            echo "is_signed_release=false" >> "$GITHUB_OUTPUT"
           fi
 
           (
@@ -104,66 +165,108 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-      - name: Prepare release title & notes
-        id: release_meta
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish GitHub Release
+        if: steps.version.outputs.should_release == 'true' && steps.build.outputs.is_signed_release == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          APP_VERSION: ${{ steps.version.outputs.app_version }}
+          RELEASE_TAG: ${{ steps.version.outputs.release_tag }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
-          VERSION="${TAG#v}"
-          TITLE="$(git for-each-ref --format='%(contents:subject)' "refs/tags/${TAG}" | head -n 1 | tr -d '\r')"
-          if [[ -z "$TITLE" ]]; then
-            TITLE="Cull ${TAG}"
-          fi
 
-          {
-            echo "title=${TITLE}"
-          } >> "$GITHUB_OUTPUT"
+          RELEASE_TITLE="$(python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
 
-          {
-            echo "### Downloads"
-            echo ""
-            echo "| APK | Recommended For | Size |"
-            echo "| :--- | :--- | :--- |"
-            if [[ -f dist/cull-arm64-v8a-release.apk ]]; then
-              ARM_SIZE="$(du -h dist/cull-arm64-v8a-release.apk | cut -f1)"
-              echo "| \`cull-arm64-v8a-release.apk\` | **Recommended** — modern 64-bit Android phones | ${ARM_SIZE} |"
-            fi
-            if [[ -f dist/cull-universal-release.apk ]]; then
-              UNI_SIZE="$(du -h dist/cull-universal-release.apk | cut -f1)"
-              echo "| \`cull-universal-release.apk\` | Fallback for older 32-bit / x86 devices | ${UNI_SIZE} |"
-            fi
-            if [[ -f dist/cull-debug.apk ]]; then
-              DBG_SIZE="$(du -h dist/cull-debug.apk | cut -f1)"
-              echo "| \`cull-debug.apk\` | Debug build (unsigned fallback) | ${DBG_SIZE} |"
-            fi
-            echo ""
-            if [[ -f CHANGELOG.md ]]; then
-              SECTION="$(awk -v ver="${VERSION}" '
-                $0 ~ "^## \\[" ver "\\]" { found=1; next }
-                found && $0 ~ "^## \\[" { exit }
-                found { print }
-              ' CHANGELOG.md)"
-              if [[ -n "$SECTION" ]]; then
-                echo "### What's Changed"
-                echo "$SECTION"
-                echo ""
-              fi
-            fi
-            echo "### SHA-256 Checksums"
-            echo '```text'
-            cat dist/*.sha256
-            echo '```'
-          } > release-notes.md
-          cat release-notes.md
+          app_version = os.environ["APP_VERSION"]
+          release_tag = os.environ["RELEASE_TAG"]
+          changelog_path = Path("CHANGELOG.md")
+          dist_dir = Path("dist")
 
-      - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          name: ${{ steps.release_meta.outputs.title }}
-          body_path: release-notes.md
-          generate_release_notes: false
-          files: |
-            dist/*.apk
-            dist/*.sha256
+          def human_size(num_bytes: int) -> str:
+              value = float(num_bytes)
+              for unit in ("B", "KB", "MB", "GB"):
+                  if value < 1024 or unit == "GB":
+                      return f"{value:.1f} {unit}" if unit != "B" else f"{int(value)} B"
+                  value /= 1024
+              return f"{value:.1f} GB"
+
+          title = f"Cull {release_tag}"
+          body_section = ""
+
+          if changelog_path.exists():
+              lines = changelog_path.read_text(encoding="utf-8").splitlines()
+              header_re = re.compile(
+                  rf"^## \[{re.escape(app_version)}\](?:\s*-\s*[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}})?(?:\s*[—–-]\s*(.+))?\s*$"
+              )
+              found = False
+              collected = []
+              for line in lines:
+                  if not found:
+                      match = header_re.match(line)
+                      if match:
+                          found = True
+                          subtitle = (match.group(1) or "").strip()
+                          if subtitle:
+                              title = f"Cull {release_tag} — {subtitle}"
+                          continue
+                  else:
+                      if line.startswith("## ["):
+                          break
+                      collected.append(line)
+              body_section = "\n".join(collected).strip()
+
+          if not body_section:
+              latest_commit = subprocess.check_output(
+                  ["git", "log", "-1", "--pretty=%s"],
+                  text=True,
+              ).strip()
+              body_section = f"- {latest_commit}"
+
+          download_rows = []
+          arm_apk = dist_dir / f"cull-{release_tag}-arm64-v8a-release.apk"
+          uni_apk = dist_dir / f"cull-{release_tag}-universal-release.apk"
+          if arm_apk.exists():
+              download_rows.append(
+                  f"| `{arm_apk.name}` | **Recommended** — modern 64-bit Android phones | {human_size(arm_apk.stat().st_size)} |"
+              )
+          if uni_apk.exists():
+              download_rows.append(
+                  f"| `{uni_apk.name}` | Fallback for all Android 8.0+ devices (32-bit / x86) | {human_size(uni_apk.stat().st_size)} |"
+              )
+
+          checksums = []
+          for sha_file in sorted(dist_dir.glob("*.sha256")):
+              checksums.append(sha_file.read_text(encoding="utf-8").strip())
+
+          notes = [
+              "### Downloads",
+              "",
+              "| APK | Recommended For | Size |",
+              "| :--- | :--- | :--- |",
+              *download_rows,
+              "",
+              "### What's Changed",
+              "",
+              body_section,
+              "",
+              "### SHA-256 Checksums",
+              "```text",
+              *checksums,
+              "```",
+          ]
+          Path("release_notes.md").write_text("\n".join(notes) + "\n", encoding="utf-8")
+          print(title)
+          PY
+          )"
+
+          echo "Publishing GitHub Release: ${RELEASE_TITLE} (${RELEASE_TAG} -> ${TARGET_SHA})"
+          gh release create "$RELEASE_TAG" \
+            --target "$TARGET_SHA" \
+            --title "$RELEASE_TITLE" \
+            --notes-file release_notes.md \
+            --latest \
+            dist/*.apk dist/*.sha256

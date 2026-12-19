@@ -65,8 +65,8 @@ Grab the latest signed APK from [**GitHub Releases**](https://github.com/kumarsu
 
 | File | Recommended For |
 | :--- | :--- |
-| `cull-arm64-v8a-release.apk` | **Recommended** — smaller download for modern 64-bit Android phones. |
-| `cull-universal-release.apk` | Fallback for older 32-bit or x86 Android devices. |
+| `cull-vX.Y.Z-arm64-v8a-release.apk` | **Recommended** — smaller download for modern 64-bit Android phones. |
+| `cull-vX.Y.Z-universal-release.apk` | Fallback for older 32-bit or x86 Android devices. |
 | `*.sha256` | SHA-256 checksums to verify integrity before installing. |
 
 > Android's native `MediaStore.createTrashRequest` (30-day Recycle Bin) requires **Android 11 (API 30+)**. On Android 8–10, Cull safely retains staged items in the Trash Tray and displays a notice.
@@ -108,9 +108,14 @@ flutter test
 flutter build apk --debug
 ```
 
-### Signed Release CI Secrets
+### Zero-Tag Auto-Release CI
 
-GitHub Actions (`.github/workflows/build_apk.yml`) builds both split (`arm64-v8a`) and `universal` signed APKs when these repository secrets are configured:
+GitHub Actions (`.github/workflows/build_apk.yml`) builds and publishes releases automatically from `pubspec.yaml`:
+
+- **Pushing to `main` without changing `version:`**: Runs `flutter analyze --fatal-warnings`, `flutter test`, builds APKs, and uploads CI artifacts only (skips duplicate release creation).
+- **Bumping `version:` in `pubspec.yaml`** (plus a matching `## [X.Y.Z] - YYYY-MM-DD — Subtitle` section in `CHANGELOG.md`) **and pushing to `main`**: Automatically creates the `vX.Y.Z` Git tag and publishes a named signed GitHub Release with `arm64-v8a` + `universal` APKs and `.sha256` checksums in one run.
+
+Required repository secrets for signed releases:
 
 | Secret | Purpose |
 | :--- | :--- |
@@ -118,8 +123,6 @@ GitHub Actions (`.github/workflows/build_apk.yml`) builds both split (`arm64-v8a
 | `KEYSTORE_PASSWORD` | Keystore password |
 | `KEY_ALIAS` | Key alias inside the keystore |
 | `KEY_PASSWORD` | Private key password |
-
-Push an annotated `v*` tag (e.g., `git tag -a v0.3.0 -m "Cull v0.3.0 — Light Table, Pop Grid & Burst Showdown" && git push origin v0.3.0`) to publish a named release with checksums.
 
 ## Contributing & License
 

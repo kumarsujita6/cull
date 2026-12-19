@@ -5,7 +5,7 @@ All notable changes to **Cull** will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.3.0] - 2026-12-19
+## [0.3.0] - 2026-12-19 — Light Table, Pop Grid & Burst Showdown
 
 ### Added
 - **4-Mode Gamified Cleanup Studio** replacing generic tilted swipe cards:
@@ -24,7 +24,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Unbounded native asset cache**: Bounded `PhotoManagerGalleryRepository._assetCache` to an LRU cache of 300 entries.
 
 ### Changed
-- Upgraded GitHub Actions workflow actions (`actions/checkout@v5`, `actions/setup-java@v5`) and release metadata generation.
+- Upgraded GitHub Actions workflow actions (`actions/checkout@v5`, `actions/setup-java@v5`) with zero-tag auto-release driven directly by `pubspec.yaml` `version:` bumps.
 - Removed obsolete tilted card stack widget (`swipe_card_stack.dart`).
 
 ## [0.2.0] - 2026-12-19
