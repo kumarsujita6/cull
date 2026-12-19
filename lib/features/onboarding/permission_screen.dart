@@ -31,17 +31,17 @@ class PermissionScreen extends ConsumerWidget {
                 const Spacer(),
                 Center(
                   child: Container(
-                    width: 88,
-                    height: 88,
+                    width: 92,
+                    height: 92,
                     decoration: BoxDecoration(
-                      color: AppColors.surface,
-                      borderRadius: BorderRadius.circular(28),
+                      color: AppColors.background,
+                      borderRadius: BorderRadius.circular(26),
                       border: Border.all(color: AppColors.border),
                     ),
-                    child: const Icon(
-                      Icons.style_rounded,
-                      color: AppColors.textPrimary,
-                      size: 40,
+                    clipBehavior: Clip.antiAlias,
+                    child: Image.asset(
+                      'assets/branding/cull_icon.png',
+                      fit: BoxFit.cover,
                     ),
                   ),
                 ),

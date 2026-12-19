@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -46,9 +47,20 @@ abstract class GalleryRepository {
 }
 
 class PhotoManagerGalleryRepository implements GalleryRepository {
+  static const int _maxCachedAssets = 300;
+
   final Map<String, AssetPathEntity> _albumCache = <String, AssetPathEntity>{};
-  final Map<String, AssetEntity> _assetCache = <String, AssetEntity>{};
+  final LinkedHashMap<String, AssetEntity> _assetCache =
+      LinkedHashMap<String, AssetEntity>();
   int _deniedAttempts = 0;
+
+  void _cacheAsset(AssetEntity entity) {
+    _assetCache.remove(entity.id);
+    _assetCache[entity.id] = entity;
+    while (_assetCache.length > _maxCachedAssets) {
+      _assetCache.remove(_assetCache.keys.first);
+    }
+  }
 
   static const PermissionRequestOption _permissionOption =
       PermissionRequestOption(
@@ -200,7 +212,7 @@ class PhotoManagerGalleryRepository implements GalleryRepository {
       final chunk = entities.sublist(start, end);
       final converted = await Future.wait(
         chunk.map((entity) async {
-          _assetCache[entity.id] = entity;
+          _cacheAsset(entity);
           int sizeBytes = 0;
           try {
             sizeBytes = await entity.fileSize;
@@ -229,13 +241,14 @@ class PhotoManagerGalleryRepository implements GalleryRepository {
   }
 
   Future<AssetEntity?> _resolveEntity(String mediaId) async {
-    final cached = _assetCache[mediaId];
+    final cached = _assetCache.remove(mediaId);
     if (cached != null) {
+      _assetCache[mediaId] = cached;
       return cached;
     }
     final fetched = await AssetEntity.fromId(mediaId);
     if (fetched != null) {
-      _assetCache[mediaId] = fetched;
+      _cacheAsset(fetched);
     }
     return fetched;
   }

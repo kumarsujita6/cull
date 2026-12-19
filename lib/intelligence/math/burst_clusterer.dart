@@ -36,6 +36,9 @@ class ClusterAssignment {
     this.burstGroupId,
     this.isBurstBest = false,
     this.isDuplicate = false,
+    this.duplicateGroupId,
+    this.duplicateCopyIndex = 0,
+    this.duplicateCopyCount = 0,
   });
 
   static const ClusterAssignment none = ClusterAssignment();
@@ -43,6 +46,9 @@ class ClusterAssignment {
   final String? burstGroupId;
   final bool isBurstBest;
   final bool isDuplicate;
+  final String? duplicateGroupId;
+  final int duplicateCopyIndex;
+  final int duplicateCopyCount;
 }
 
 class BurstClusterer {
@@ -137,10 +143,15 @@ class BurstClusterer {
     }
 
     final isDuplicateByIndex = List<bool>.filled(n, false);
+    final dupGroupIdByIndex = List<String?>.filled(n, null);
+    final dupCopyIndexByIndex = List<int>.filled(n, 0);
+    final dupCopyCountByIndex = List<int>.filled(n, 0);
     for (final indices in dupGroups.values) {
       if (indices.length < 2) {
         continue;
       }
+      final sortedIds = indices.map((idx) => sorted[idx].id).toList()..sort();
+      final groupId = 'dup_${sortedIds.first}';
       var primaryIdx = indices.first;
       for (var k = 1; k < indices.length; k++) {
         final candidateIdx = indices[k];
@@ -149,7 +160,15 @@ class BurstClusterer {
           primaryIdx = candidateIdx;
         }
       }
-      for (final idx in indices) {
+      final orderedCopies = <int>[
+        primaryIdx,
+        ...indices.where((idx) => idx != primaryIdx),
+      ];
+      for (var position = 0; position < orderedCopies.length; position++) {
+        final idx = orderedCopies[position];
+        dupGroupIdByIndex[idx] = groupId;
+        dupCopyIndexByIndex[idx] = position + 1;
+        dupCopyCountByIndex[idx] = orderedCopies.length;
         isDuplicateByIndex[idx] = idx != primaryIdx;
       }
     }
@@ -160,6 +179,9 @@ class BurstClusterer {
         burstGroupId: burstGroupIdByIndex[i],
         isBurstBest: isBurstBestByIndex[i],
         isDuplicate: isDuplicateByIndex[i],
+        duplicateGroupId: dupGroupIdByIndex[i],
+        duplicateCopyIndex: dupCopyIndexByIndex[i],
+        duplicateCopyCount: dupCopyCountByIndex[i],
       );
     }
     return result;

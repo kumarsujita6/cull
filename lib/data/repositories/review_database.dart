@@ -51,6 +51,12 @@ abstract class ReviewStore {
   Future<String?> getPreference(String key);
 
   Future<void> setPreference(String key, String value);
+
+  Future<ProgressionStats> getProgressionStats();
+
+  Future<ProgressionStats> recordCleanupStreak({DateTime? completedAt});
+
+  Future<void> updateBestCombo(int combo);
 }
 
 class ReviewDatabase implements ReviewStore {
@@ -61,12 +67,13 @@ class ReviewDatabase implements ReviewStore {
   });
 
   static const String _dbName = 'cull_reviews.db';
-  static const int dbVersion = 2;
+  static const int dbVersion = 3;
 
   static const String tableReviewedMedia = 'reviewed_media';
   static const String tableCleanupHistory = 'cleanup_history';
   static const String tableMediaAnalysis = 'media_analysis';
   static const String tableAppPreferences = 'app_preferences';
+  static const String tableUserProgression = 'user_progression';
 
   static const String indexAnalysisScore = 'idx_analysis_score';
   static const String indexAnalysisBurst = 'idx_analysis_burst';
@@ -92,10 +99,14 @@ class ReviewDatabase implements ReviewStore {
         onCreate: (db, version) async {
           await _createV1Tables(db);
           await _createV2Tables(db);
+          await _createV3Tables(db);
         },
         onUpgrade: (db, oldVersion, newVersion) async {
           if (oldVersion < 2) {
             await _createV2Tables(db);
+          }
+          if (oldVersion < 3) {
+            await _createV3Tables(db);
           }
         },
       ),
@@ -160,6 +171,27 @@ class ReviewDatabase implements ReviewStore {
         value TEXT NOT NULL
       )
     ''');
+  }
+
+  static Future<void> _createV3Tables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS $tableUserProgression (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        daily_streak INTEGER NOT NULL DEFAULT 0,
+        last_cleanup_date TEXT,
+        best_combo INTEGER NOT NULL DEFAULT 0
+      )
+    ''');
+    await db.insert(
+      tableUserProgression,
+      const <String, Object?>{
+        'id': 1,
+        'daily_streak': 0,
+        'last_cleanup_date': null,
+        'best_combo': 0,
+      },
+      conflictAlgorithm: ConflictAlgorithm.ignore,
+    );
   }
 
   @override
@@ -387,6 +419,96 @@ class ReviewDatabase implements ReviewStore {
       <String, Object>{'key': key, 'value': value},
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
+  }
+
+  @override
+  Future<ProgressionStats> getProgressionStats() async {
+    final db = await database;
+    final rows = await db.query(
+      tableUserProgression,
+      where: 'id = 1',
+      limit: 1,
+    );
+    if (rows.isEmpty) {
+      return ProgressionStats.empty;
+    }
+    final row = rows.first;
+    return ProgressionStats(
+      dailyStreak: (row['daily_streak'] as num?)?.toInt() ?? 0,
+      lastCleanupDate: row['last_cleanup_date'] as String?,
+      bestCombo: (row['best_combo'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  @override
+  Future<ProgressionStats> recordCleanupStreak({DateTime? completedAt}) async {
+    final db = await database;
+    final current = await getProgressionStats();
+    final now = completedAt ?? DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final todayKey = _formatDateKey(today);
+
+    var nextStreak = 1;
+    final lastKey = current.lastCleanupDate;
+    if (lastKey != null && lastKey.isNotEmpty) {
+      final parsed = DateTime.tryParse(lastKey);
+      if (parsed != null) {
+        final lastDate = DateTime(parsed.year, parsed.month, parsed.day);
+        final diffDays = today.difference(lastDate).inDays;
+        if (diffDays <= 0) {
+          nextStreak = current.dailyStreak <= 0 ? 1 : current.dailyStreak;
+        } else if (diffDays == 1) {
+          nextStreak = current.dailyStreak + 1;
+        } else {
+          nextStreak = 1;
+        }
+      }
+    }
+
+    final updated = current.copyWith(
+      dailyStreak: nextStreak,
+      lastCleanupDate: todayKey,
+    );
+    await db.insert(
+      tableUserProgression,
+      <String, Object?>{
+        'id': 1,
+        'daily_streak': updated.dailyStreak,
+        'last_cleanup_date': updated.lastCleanupDate,
+        'best_combo': updated.bestCombo,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+    return updated;
+  }
+
+  @override
+  Future<void> updateBestCombo(int combo) async {
+    if (combo <= 0) {
+      return;
+    }
+    final db = await database;
+    final current = await getProgressionStats();
+    if (combo <= current.bestCombo) {
+      return;
+    }
+    await db.insert(
+      tableUserProgression,
+      <String, Object?>{
+        'id': 1,
+        'daily_streak': current.dailyStreak,
+        'last_cleanup_date': current.lastCleanupDate,
+        'best_combo': combo,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
+  }
+
+  static String _formatDateKey(DateTime date) {
+    final y = date.year.toString().padLeft(4, '0');
+    final m = date.month.toString().padLeft(2, '0');
+    final d = date.day.toString().padLeft(2, '0');
+    return '$y-$m-$d';
   }
 
   Future<void> close() async {

@@ -1,8 +1,8 @@
 import 'dart:async';
 
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/byte_formatter.dart';
@@ -13,8 +13,10 @@ import '../settings/settings_sheet.dart';
 import '../tray/trash_tray_screen.dart';
 import 'deck_controller.dart';
 import 'widgets/album_picker_sheet.dart';
+import 'widgets/burst_showdown_view.dart';
+import 'widgets/light_table_view.dart';
 import 'widgets/photo_zoom_modal.dart';
-import 'widgets/swipe_card_stack.dart';
+import 'widgets/pop_grid_view.dart';
 
 class DeckScreen extends ConsumerStatefulWidget {
   const DeckScreen({super.key});
@@ -24,11 +26,10 @@ class DeckScreen extends ConsumerStatefulWidget {
 }
 
 class _DeckScreenState extends ConsumerState<DeckScreen> {
-  final SwipeCardStackController _stackController = SwipeCardStackController();
   String _lastPreloadSignature = '';
 
   void _preloadNextThumbnails(List<MediaItem> deck) {
-    final ids = deck.take(5).map((item) => item.id).toList();
+    final ids = deck.take(8).map((item) => item.id).toList();
     final signature = ids.join('|');
     if (signature == _lastPreloadSignature || ids.isEmpty) {
       return;
@@ -88,22 +89,11 @@ class _DeckScreenState extends ConsumerState<DeckScreen> {
     await controller.undo();
   }
 
-  void _handleSwipeCommitted(SwipeDirection direction) {
-    final controller = ref.read(deckControllerProvider.notifier);
-    switch (direction) {
-      case SwipeDirection.left:
-        controller.swipeLeft();
-      case SwipeDirection.right:
-        unawaited(controller.swipeRight());
-      case SwipeDirection.up:
-        controller.swipeUp();
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final state = ref.watch(deckControllerProvider);
     final cache = ref.watch(thumbnailCacheProvider);
+    final controller = ref.read(deckControllerProvider.notifier);
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
@@ -112,7 +102,6 @@ class _DeckScreenState extends ConsumerState<DeckScreen> {
     });
 
     final albumTitle = state.selectedAlbum?.displayName ?? 'All Photos';
-    final hasCards = state.deck.isNotEmpty;
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
       value: AppTheme.overlayStyle,
@@ -125,9 +114,17 @@ class _DeckScreenState extends ConsumerState<DeckScreen> {
                 albumTitle: albumTitle,
                 stagedBytes: state.stagedBytes,
                 stagedCount: state.stagedCount,
+                currentCombo: state.currentCombo,
                 onTapAlbum: _openAlbumPicker,
                 onTapTray: _openTrashTray,
                 onTapSettings: () => SettingsSheet.show(context),
+              ),
+              _ModeSwitcherBar(
+                activeMode: state.activeMode,
+                onSelect: (mode) {
+                  unawaited(HapticFeedback.selectionClick());
+                  controller.setMode(mode);
+                },
               ),
               _IndexingBar(progress: state.indexingProgress),
               _SmartPurgeToolbar(
@@ -135,32 +132,19 @@ class _DeckScreenState extends ConsumerState<DeckScreen> {
                 quickSweepCount: state.quickSweepCount,
                 quickSweepBytes: state.quickSweepBytes,
                 showQuickSweep: state.canQuickSweep,
-                onToggleSort: () =>
-                    ref.read(deckControllerProvider.notifier).toggleSortMode(),
+                feedback: state.lastFeedback,
+                onToggleSort: controller.toggleSortMode,
                 onQuickSweep: _handleQuickSweep,
               ),
               if (state.permissionStatus == GalleryPermissionStatus.limited)
                 Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
                   child: _LimitedAccessPill(
-                    onTap: () => ref
-                        .read(deckControllerProvider.notifier)
-                        .manageLimitedPhotos(),
+                    onTap: controller.manageLimitedPhotos,
                   ),
                 ),
               Expanded(
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 6, 16, 4),
-                  child: _buildStage(context, state, cache),
-                ),
-              ),
-              _BottomControlBar(
-                canUndo: state.canUndo,
-                hasCards: hasCards,
-                onUndo: _handleUndo,
-                onTrash: () => _stackController.swipe(SwipeDirection.left),
-                onSkip: () => _stackController.swipe(SwipeDirection.up),
-                onKeep: () => _stackController.swipe(SwipeDirection.right),
+                child: _buildActiveMode(context, state, cache, controller),
               ),
             ],
           ),
@@ -169,10 +153,11 @@ class _DeckScreenState extends ConsumerState<DeckScreen> {
     );
   }
 
-  Widget _buildStage(
+  Widget _buildActiveMode(
     BuildContext context,
     DeckState state,
     ThumbnailCache cache,
+    DeckController controller,
   ) {
     if (state.isLoadingAlbum && state.deck.isEmpty) {
       return const Center(
@@ -187,24 +172,80 @@ class _DeckScreenState extends ConsumerState<DeckScreen> {
       );
     }
 
-    if (state.deck.isEmpty) {
-      return _EmptyDeckView(
-        albumName: state.selectedAlbum?.displayName ?? 'this album',
-        stagedCount: state.stagedCount,
-        stagedBytes: state.stagedBytes,
-        errorMessage: state.errorMessage,
-        onSwitchAlbum: _openAlbumPicker,
-        onOpenTray: _openTrashTray,
+    if (state.deck.isEmpty &&
+        !(state.activeMode == CleanupMode.bossFight && state.isBossDefeated)) {
+      return Padding(
+        padding: const EdgeInsets.all(16),
+        child: _EmptyDeckView(
+          albumName: state.selectedAlbum?.displayName ?? 'this album',
+          stagedCount: state.stagedCount,
+          stagedBytes: state.stagedBytes,
+          errorMessage: state.errorMessage,
+          onSwitchAlbum: _openAlbumPicker,
+          onOpenTray: _openTrashTray,
+        ),
       );
     }
 
-    return SwipeCardStack(
-      items: state.deck,
-      thumbnailCache: cache,
-      controller: _stackController,
-      onSwipeCommitted: _handleSwipeCommitted,
-      onTapCard: (item) => PhotoZoomModal.show(context, item),
-    );
+    switch (state.activeMode) {
+      case CleanupMode.lightTable:
+        return LightTableView(
+          items: state.deck,
+          thumbnailCache: cache,
+          stagedCount: state.stagedCount,
+          canUndo: state.canUndo,
+          onIncinerate: (item) => controller.stageItem(item),
+          onVault: (item) => unawaited(controller.keepItem(item)),
+          onUndo: _handleUndo,
+          onOpenTray: _openTrashTray,
+          onTapCard: (item) => PhotoZoomModal.show(context, item),
+          onScrubTo: controller.scrubToCard,
+        );
+      case CleanupMode.popGrid:
+        return PopGridView(
+          board: state.popGridBoard,
+          selectedIds: state.popSelectedIds,
+          thumbnailCache: cache,
+          onTogglePop: controller.togglePopSelection,
+          onCommit: () => unawaited(controller.commitPopGridBoard()),
+          onZoom: (item) => PhotoZoomModal.show(context, item),
+          canUndo: state.canUndo,
+          onUndo: _handleUndo,
+        );
+      case CleanupMode.burstShowdown:
+        return BurstShowdownView(
+          cluster: state.activeCluster,
+          remainingClusterCount: state.availableClusters.length,
+          winnerIds: state.showdownWinnerIds,
+          thumbnailCache: cache,
+          onToggleWinner: controller.toggleShowdownWinner,
+          onCommit: () => unawaited(controller.commitShowdownCluster()),
+          onZoom: (item) => PhotoZoomModal.show(context, item),
+          onSwitchToLightTable: () =>
+              controller.setMode(CleanupMode.lightTable),
+          onSwitchToPopGrid: () => controller.setMode(CleanupMode.popGrid),
+        );
+      case CleanupMode.bossFight:
+        return LightTableView(
+          items: state.bossFightQueue,
+          thumbnailCache: cache,
+          stagedCount: state.stagedCount,
+          canUndo: state.canUndo,
+          isBossMode: true,
+          bossTargetBytes: state.bossTargetBytes,
+          bossCurrentHpBytes: state.bossCurrentHpBytes,
+          bossHpFraction: state.bossHpFraction,
+          isBossDefeated: state.isBossDefeated,
+          onExitBossMode: () => controller.setMode(CleanupMode.lightTable),
+          onIncinerate: (item) =>
+              controller.stageItem(item, fromBossFight: true),
+          onVault: (item) => unawaited(controller.keepItem(item)),
+          onUndo: _handleUndo,
+          onOpenTray: _openTrashTray,
+          onTapCard: (item) => PhotoZoomModal.show(context, item),
+          onScrubTo: controller.scrubToCard,
+        );
+    }
   }
 }
 
@@ -213,6 +254,7 @@ class _TopHud extends StatelessWidget {
     required this.albumTitle,
     required this.stagedBytes,
     required this.stagedCount,
+    required this.currentCombo,
     required this.onTapAlbum,
     required this.onTapTray,
     required this.onTapSettings,
@@ -221,6 +263,7 @@ class _TopHud extends StatelessWidget {
   final String albumTitle;
   final int stagedBytes;
   final int stagedCount;
+  final int currentCombo;
   final VoidCallback onTapAlbum;
   final VoidCallback onTapTray;
   final VoidCallback onTapSettings;
@@ -228,7 +271,7 @@ class _TopHud extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 10, 12, 8),
+      padding: const EdgeInsets.fromLTRB(14, 8, 10, 6),
       child: Row(
         children: <Widget>[
           Flexible(
@@ -245,7 +288,7 @@ class _TopHud extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
-                        fontSize: 13.5,
+                        fontSize: 13,
                         fontWeight: FontWeight.w600,
                         color: AppColors.textPrimary,
                       ),
@@ -254,37 +297,113 @@ class _TopHud extends StatelessWidget {
                   const SizedBox(width: 2),
                   const Icon(
                     Icons.keyboard_arrow_down_rounded,
-                    size: 18,
+                    size: 17,
                     color: AppColors.textSecondary,
                   ),
                 ],
               ),
             ),
           ),
-          const SizedBox(width: 8),
+          const SizedBox(width: 6),
           Flexible(
             flex: 3,
-            child: _StagedOdometerPill(
-              stagedBytes: stagedBytes,
+            child: _StagedOdometerPill(stagedBytes: stagedBytes),
+          ),
+          if (currentCombo >= 3) ...<Widget>[
+            const SizedBox(width: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+              decoration: BoxDecoration(
+                color: AppColors.skip.withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(18),
+                border: Border.all(
+                  color: AppColors.skip.withValues(alpha: 0.55),
+                ),
+              ),
+              child: Text(
+                '${currentCombo}x',
+                style: const TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w800,
+                  color: AppColors.skip,
+                ),
+              ),
             ),
-          ),
+          ],
           const Spacer(),
-          _TrashTrayPill(
-            count: stagedCount,
-            onTap: onTapTray,
-          ),
-          const SizedBox(width: 4),
+          _TrashTrayPill(count: stagedCount, onTap: onTapTray),
+          const SizedBox(width: 2),
           IconButton(
             tooltip: 'Settings',
             visualDensity: VisualDensity.compact,
             onPressed: onTapSettings,
             icon: const Icon(
               Icons.tune_rounded,
-              size: 20,
+              size: 19,
               color: AppColors.textSecondary,
             ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _ModeSwitcherBar extends StatelessWidget {
+  const _ModeSwitcherBar({
+    required this.activeMode,
+    required this.onSelect,
+  });
+
+  final CleanupMode activeMode;
+  final ValueChanged<CleanupMode> onSelect;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      margin: const EdgeInsets.fromLTRB(14, 0, 14, 6),
+      padding: const EdgeInsets.all(3),
+      decoration: BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Row(
+        children: CleanupMode.values.map((mode) {
+          final isSelected = mode == activeMode;
+          return Expanded(
+            child: GestureDetector(
+              key: ValueKey<String>('mode-${mode.name}'),
+              onTap: () => onSelect(mode),
+              child: AnimatedContainer(
+                duration: const Duration(milliseconds: 160),
+                padding: const EdgeInsets.symmetric(vertical: 7),
+                decoration: BoxDecoration(
+                  color: isSelected
+                      ? AppColors.surfaceElevated
+                      : Colors.transparent,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: isSelected ? AppColors.border : Colors.transparent,
+                  ),
+                ),
+                child: Text(
+                  mode.label,
+                  textAlign: TextAlign.center,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+                    color: isSelected
+                        ? AppColors.textPrimary
+                        : AppColors.textSecondary,
+                  ),
+                ),
+              ),
+            ),
+          );
+        }).toList(),
       ),
     );
   }
@@ -309,7 +428,7 @@ class _HudPillButton extends StatelessWidget {
         onTap: onTap,
         borderRadius: BorderRadius.circular(22),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(22),
             border: Border.all(color: AppColors.border),
@@ -330,7 +449,7 @@ class _StagedOdometerPill extends StatelessWidget {
   Widget build(BuildContext context) {
     final hasStaged = stagedBytes > 0;
     return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
       decoration: BoxDecoration(
         color: AppColors.surface,
         borderRadius: BorderRadius.circular(22),
@@ -351,11 +470,11 @@ class _StagedOdometerPill extends StatelessWidget {
               color: hasStaged ? AppColors.trash : AppColors.textMuted,
             ),
           ),
-          const SizedBox(width: 6),
+          const SizedBox(width: 5),
           Flexible(
             child: TweenAnimationBuilder<double>(
               tween: Tween<double>(end: stagedBytes.toDouble()),
-              duration: const Duration(milliseconds: 260),
+              duration: const Duration(milliseconds: 240),
               curve: Curves.easeOutCubic,
               builder: (context, animatedBytes, _) {
                 return Text(
@@ -364,7 +483,7 @@ class _StagedOdometerPill extends StatelessWidget {
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
-                    fontSize: 12,
+                    fontSize: 11.5,
                     fontWeight: FontWeight.w600,
                     fontFeatures: const <FontFeature>[
                       FontFeature.tabularFigures(),
@@ -405,7 +524,7 @@ class _TrashTrayPill extends StatelessWidget {
         onTap: onTap,
         borderRadius: BorderRadius.circular(22),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 7),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(22),
             border: Border.all(
@@ -419,13 +538,13 @@ class _TrashTrayPill extends StatelessWidget {
             children: <Widget>[
               Icon(
                 Icons.delete_outline_rounded,
-                size: 17,
+                size: 16,
                 color: hasItems ? AppColors.trash : AppColors.textSecondary,
               ),
-              const SizedBox(width: 5),
+              const SizedBox(width: 4),
               Container(
                 constraints: const BoxConstraints(minWidth: 18),
-                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
                 decoration: BoxDecoration(
                   color: hasItems ? AppColors.trash : AppColors.surfaceElevated,
                   borderRadius: BorderRadius.circular(10),
@@ -435,7 +554,7 @@ class _TrashTrayPill extends StatelessWidget {
                   key: const ValueKey<String>('trash-tray-badge'),
                   textAlign: TextAlign.center,
                   style: TextStyle(
-                    fontSize: 11.5,
+                    fontSize: 11,
                     fontWeight: FontWeight.w700,
                     color: hasItems
                         ? AppColors.textPrimary
@@ -477,13 +596,13 @@ class _IndexingBar extends StatelessWidget {
                   ),
                 ),
                 Padding(
-                  padding: const EdgeInsets.only(top: 4, right: 16),
+                  padding: const EdgeInsets.only(top: 3, right: 14),
                   child: Align(
                     alignment: Alignment.centerRight,
                     child: Text(
                       'Analyzing ${progress.completed} / ${progress.total}',
                       style: const TextStyle(
-                        fontSize: 10.5,
+                        fontSize: 10,
                         fontWeight: FontWeight.w500,
                         color: AppColors.textMuted,
                       ),
@@ -503,6 +622,7 @@ class _SmartPurgeToolbar extends StatelessWidget {
     required this.quickSweepCount,
     required this.quickSweepBytes,
     required this.showQuickSweep,
+    required this.feedback,
     required this.onToggleSort,
     required this.onQuickSweep,
   });
@@ -511,6 +631,7 @@ class _SmartPurgeToolbar extends StatelessWidget {
   final int quickSweepCount;
   final int quickSweepBytes;
   final bool showQuickSweep;
+  final FeedbackChipEvent? feedback;
   final VoidCallback onToggleSort;
   final VoidCallback onQuickSweep;
 
@@ -518,7 +639,7 @@ class _SmartPurgeToolbar extends StatelessWidget {
   Widget build(BuildContext context) {
     final isSmart = sortMode == DeckSortMode.smartPurge;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 2, 16, 6),
+      padding: const EdgeInsets.fromLTRB(14, 0, 14, 6),
       child: Row(
         children: <Widget>[
           Material(
@@ -529,7 +650,7 @@ class _SmartPurgeToolbar extends StatelessWidget {
               onTap: onToggleSort,
               borderRadius: BorderRadius.circular(18),
               child: Container(
-                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                 decoration: BoxDecoration(
                   borderRadius: BorderRadius.circular(18),
                   border: Border.all(
@@ -545,14 +666,14 @@ class _SmartPurgeToolbar extends StatelessWidget {
                       isSmart
                           ? Icons.auto_awesome_rounded
                           : Icons.schedule_rounded,
-                      size: 13.5,
+                      size: 13,
                       color: isSmart ? AppColors.keep : AppColors.textSecondary,
                     ),
                     const SizedBox(width: 5),
                     Text(
                       isSmart ? 'Smart Purge' : 'Newest First',
                       style: const TextStyle(
-                        fontSize: 12,
+                        fontSize: 11.5,
                         fontWeight: FontWeight.w600,
                         color: AppColors.textPrimary,
                       ),
@@ -562,6 +683,28 @@ class _SmartPurgeToolbar extends StatelessWidget {
               ),
             ),
           ),
+          if (feedback != null) ...<Widget>[
+            const SizedBox(width: 8),
+            Container(
+              key: ValueKey<int>(feedback!.nonce),
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+              decoration: BoxDecoration(
+                color: (feedback!.isPositive ? AppColors.keep : AppColors.trash)
+                    .withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Text(
+                feedback!.text,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: feedback!.isPositive
+                      ? AppColors.keep
+                      : AppColors.trash,
+                ),
+              ),
+            ),
+          ],
           const Spacer(),
           if (showQuickSweep)
             Flexible(
@@ -574,8 +717,8 @@ class _SmartPurgeToolbar extends StatelessWidget {
                   borderRadius: BorderRadius.circular(18),
                   child: Container(
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 11,
-                      vertical: 6,
+                      horizontal: 10,
+                      vertical: 5,
                     ),
                     decoration: BoxDecoration(
                       borderRadius: BorderRadius.circular(18),
@@ -589,7 +732,7 @@ class _SmartPurgeToolbar extends StatelessWidget {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: const TextStyle(
-                        fontSize: 11.5,
+                        fontSize: 11,
                         fontWeight: FontWeight.w700,
                         color: AppColors.trash,
                       ),
@@ -671,7 +814,6 @@ class _QuickSweepSheet extends StatelessWidget {
                 style: const TextStyle(
                   fontSize: 19,
                   fontWeight: FontWeight.w700,
-                  letterSpacing: -0.3,
                   color: AppColors.textPrimary,
                 ),
               ),
@@ -765,7 +907,7 @@ class _LimitedAccessPill extends StatelessWidget {
         onTap: onTap,
         borderRadius: BorderRadius.circular(14),
         child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 9),
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(14),
             border: Border.all(color: AppColors.border),
@@ -796,128 +938,6 @@ class _LimitedAccessPill extends StatelessWidget {
                 ),
               ),
             ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _BottomControlBar extends StatelessWidget {
-  const _BottomControlBar({
-    required this.canUndo,
-    required this.hasCards,
-    required this.onUndo,
-    required this.onTrash,
-    required this.onSkip,
-    required this.onKeep,
-  });
-
-  final bool canUndo;
-  final bool hasCards;
-  final VoidCallback onUndo;
-  final VoidCallback onTrash;
-  final VoidCallback onSkip;
-  final VoidCallback onKeep;
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(24, 12, 24, 18),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-        children: <Widget>[
-          _CircleActionButton(
-            key: const ValueKey<String>('action-undo'),
-            tooltip: 'Undo',
-            icon: Icons.undo_rounded,
-            color: AppColors.textPrimary,
-            size: 52,
-            iconSize: 23,
-            enabled: canUndo,
-            onPressed: onUndo,
-          ),
-          _CircleActionButton(
-            key: const ValueKey<String>('action-trash'),
-            tooltip: 'Trash',
-            icon: Icons.delete_outline_rounded,
-            color: AppColors.trash,
-            size: 64,
-            iconSize: 28,
-            enabled: hasCards,
-            onPressed: onTrash,
-          ),
-          _CircleActionButton(
-            key: const ValueKey<String>('action-skip'),
-            tooltip: 'Skip',
-            icon: Icons.arrow_upward_rounded,
-            color: AppColors.skip,
-            size: 52,
-            iconSize: 23,
-            enabled: hasCards,
-            onPressed: onSkip,
-          ),
-          _CircleActionButton(
-            key: const ValueKey<String>('action-keep'),
-            tooltip: 'Keep',
-            icon: Icons.check_rounded,
-            color: AppColors.keep,
-            size: 64,
-            iconSize: 30,
-            enabled: hasCards,
-            onPressed: onKeep,
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _CircleActionButton extends StatelessWidget {
-  const _CircleActionButton({
-    required this.tooltip,
-    required this.icon,
-    required this.color,
-    required this.size,
-    required this.iconSize,
-    required this.enabled,
-    required this.onPressed,
-    super.key,
-  });
-
-  final String tooltip;
-  final IconData icon;
-  final Color color;
-  final double size;
-  final double iconSize;
-  final bool enabled;
-  final VoidCallback onPressed;
-
-  @override
-  Widget build(BuildContext context) {
-    final effectiveColor = enabled ? color : AppColors.textMuted;
-    return Semantics(
-      button: true,
-      enabled: enabled,
-      label: tooltip,
-      child: Material(
-        color: AppColors.surface,
-        shape: CircleBorder(
-          side: BorderSide(
-            color: enabled ? color.withValues(alpha: 0.35) : AppColors.border,
-          ),
-        ),
-        child: InkWell(
-          onTap: enabled ? onPressed : null,
-          customBorder: const CircleBorder(),
-          child: SizedBox(
-            width: size,
-            height: size,
-            child: Icon(
-              icon,
-              size: iconSize,
-              color: effectiveColor,
-            ),
           ),
         ),
       ),
@@ -978,14 +998,12 @@ class _EmptyDeckView extends StatelessWidget {
               style: const TextStyle(
                 fontSize: 24,
                 fontWeight: FontWeight.w700,
-                letterSpacing: -0.5,
                 color: AppColors.textPrimary,
               ),
             ),
             const SizedBox(height: 8),
             Text(
-              errorMessage ??
-                  'You reviewed every photo in $albumName.',
+              errorMessage ?? 'You reviewed every photo in $albumName.',
               textAlign: TextAlign.center,
               style: const TextStyle(
                 fontSize: 14.5,

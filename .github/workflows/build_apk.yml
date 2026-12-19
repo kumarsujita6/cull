@@ -19,10 +19,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - name: Setup Java 17 (Temurin)
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
@@ -42,7 +44,7 @@ jobs:
       - name: Run automated tests
         run: flutter test
 
-      - name: Build Android APK
+      - name: Build Android APKs
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
@@ -50,6 +52,7 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
           set -euo pipefail
+          rm -rf dist
           mkdir -p dist
 
           if [[ -n "$KEYSTORE_BASE64" && -n "$KEYSTORE_PASSWORD" && -n "$KEY_ALIAS" && -n "$KEY_PASSWORD" ]]; then
@@ -69,35 +72,98 @@ jobs:
               printf 'storeFile=upload-keystore.jks\n'
             } > android/key.properties
 
+            echo "Building split-per-abi release APKs..."
+            flutter build apk --release --split-per-abi
+            cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk dist/cull-arm64-v8a-release.apk
+
+            echo "Building universal release APK..."
             flutter build apk --release
-            cp build/app/outputs/flutter-apk/app-release.apk dist/cull-release.apk
-            APK_FILE="cull-release.apk"
+            cp build/app/outputs/flutter-apk/app-release.apk dist/cull-universal-release.apk
           else
             echo "::notice::Signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD) are not all set. Building debug APK."
             flutter build apk --debug
             cp build/app/outputs/flutter-apk/app-debug.apk dist/cull-debug.apk
-            APK_FILE="cull-debug.apk"
           fi
 
-          (cd dist && sha256sum "$APK_FILE" > "${APK_FILE}.sha256")
+          (
+            cd dist
+            for apk in *.apk; do
+              sha256sum "$apk" > "${apk}.sha256"
+            done
+          )
           ls -lh dist/
 
       - name: Clean up signing files
         if: always()
         run: rm -f android/app/upload-keystore.jks android/key.properties
 
-      - name: Upload APK artifact
+      - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
         with:
           name: cull-apk
           path: dist/*
           if-no-files-found: error
 
+      - name: Prepare release title & notes
+        id: release_meta
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          TITLE="$(git for-each-ref --format='%(contents:subject)' "refs/tags/${TAG}" | head -n 1 | tr -d '\r')"
+          if [[ -z "$TITLE" ]]; then
+            TITLE="Cull ${TAG}"
+          fi
+
+          {
+            echo "title=${TITLE}"
+          } >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Downloads"
+            echo ""
+            echo "| APK | Recommended For | Size |"
+            echo "| :--- | :--- | :--- |"
+            if [[ -f dist/cull-arm64-v8a-release.apk ]]; then
+              ARM_SIZE="$(du -h dist/cull-arm64-v8a-release.apk | cut -f1)"
+              echo "| \`cull-arm64-v8a-release.apk\` | **Recommended** — modern 64-bit Android phones | ${ARM_SIZE} |"
+            fi
+            if [[ -f dist/cull-universal-release.apk ]]; then
+              UNI_SIZE="$(du -h dist/cull-universal-release.apk | cut -f1)"
+              echo "| \`cull-universal-release.apk\` | Fallback for older 32-bit / x86 devices | ${UNI_SIZE} |"
+            fi
+            if [[ -f dist/cull-debug.apk ]]; then
+              DBG_SIZE="$(du -h dist/cull-debug.apk | cut -f1)"
+              echo "| \`cull-debug.apk\` | Debug build (unsigned fallback) | ${DBG_SIZE} |"
+            fi
+            echo ""
+            if [[ -f CHANGELOG.md ]]; then
+              SECTION="$(awk -v ver="${VERSION}" '
+                $0 ~ "^## \\[" ver "\\]" { found=1; next }
+                found && $0 ~ "^## \\[" { exit }
+                found { print }
+              ' CHANGELOG.md)"
+              if [[ -n "$SECTION" ]]; then
+                echo "### What's Changed"
+                echo "$SECTION"
+                echo ""
+              fi
+            fi
+            echo "### SHA-256 Checksums"
+            echo '```text'
+            cat dist/*.sha256
+            echo '```'
+          } > release-notes.md
+          cat release-notes.md
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          name: ${{ steps.release_meta.outputs.title }}
+          body_path: release-notes.md
+          generate_release_notes: false
           files: |
             dist/*.apk
             dist/*.sha256

@@ -1,9 +1,11 @@
 import 'dart:async';
 import 'dart:collection';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/utils/byte_formatter.dart';
 import '../../data/models/media_item.dart';
 import '../../data/models/review_status.dart';
 import '../../data/models/session_summary.dart';
@@ -50,9 +52,59 @@ final deckControllerProvider = NotifierProvider<DeckController, DeckState>(
   DeckController.new,
 );
 
+enum CleanupMode {
+  lightTable('Light Table'),
+  popGrid('Pop Grid'),
+  burstShowdown('Showdown'),
+  bossFight('Boss Fight');
+
+  const CleanupMode(this.label);
+
+  final String label;
+}
+
 enum DeckSortMode {
   smartPurge,
   newestFirst,
+}
+
+@immutable
+class MediaCluster {
+  const MediaCluster({
+    required this.groupId,
+    required this.isDuplicateGroup,
+    required this.items,
+    required this.recommendedWinnerIds,
+  });
+
+  final String groupId;
+  final bool isDuplicateGroup;
+  final List<MediaItem> items;
+  final Set<String> recommendedWinnerIds;
+
+  String get title => isDuplicateGroup ? 'Duplicate Copies' : 'Burst Shot';
+}
+
+@immutable
+class PopGridCommitResult {
+  const PopGridCommitResult({
+    required this.stagedItems,
+    required this.keptItems,
+  });
+
+  final List<MediaItem> stagedItems;
+  final List<MediaItem> keptItems;
+}
+
+@immutable
+class ShowdownCommitResult {
+  const ShowdownCommitResult({
+    required this.keptItems,
+    required this.stagedItems,
+  });
+
+  final List<MediaItem> keptItems;
+  final List<MediaItem> stagedItems;
 }
 
 /// In-memory bounded LRU thumbnail cache with request deduplication.
@@ -150,10 +202,25 @@ class SwipeHistoryEntry {
   const SwipeHistoryEntry({
     required this.item,
     required this.action,
+    this.fromBossFight = false,
   });
 
   final MediaItem item;
   final SwipeActionType action;
+  final bool fromBossFight;
+}
+
+@immutable
+class FeedbackChipEvent {
+  const FeedbackChipEvent({
+    required this.text,
+    required this.isPositive,
+    required this.nonce,
+  });
+
+  final String text;
+  final bool isPositive;
+  final int nonce;
 }
 
 @immutable
@@ -171,12 +238,24 @@ class DeckState {
     this.trashTray = const <MediaItem>[],
     this.undoStack = const <SwipeHistoryEntry>[],
     this.lifetimeStats = LifetimeStats.empty,
+    this.progression = ProgressionStats.empty,
+    this.activeMode = CleanupMode.lightTable,
     this.sortMode = DeckSortMode.smartPurge,
     this.smartMlBoostEnabled = true,
     this.indexingProgress = IndexingProgress.idle,
     this.indexedPhotoCount = 0,
+    this.currentCombo = 0,
+    this.popSelectedIds = const <String>{},
+    this.activeShowdownGroupId,
+    this.showdownWinnerIds = const <String>{},
+    this.bossTargetBytes = 0,
+    this.bossDamageBytes = 0,
+    this.lastFeedback,
     this.errorMessage,
   });
+
+  static const int bossCapBytes = 500 * 1024 * 1024;
+  static const int heavyBytesThreshold = 8 * 1024 * 1024;
 
   final GalleryPermissionStatus permissionStatus;
   final bool isInitializing;
@@ -190,10 +269,19 @@ class DeckState {
   final List<MediaItem> trashTray;
   final List<SwipeHistoryEntry> undoStack;
   final LifetimeStats lifetimeStats;
+  final ProgressionStats progression;
+  final CleanupMode activeMode;
   final DeckSortMode sortMode;
   final bool smartMlBoostEnabled;
   final IndexingProgress indexingProgress;
   final int indexedPhotoCount;
+  final int currentCombo;
+  final Set<String> popSelectedIds;
+  final String? activeShowdownGroupId;
+  final Set<String> showdownWinnerIds;
+  final int bossTargetBytes;
+  final int bossDamageBytes;
+  final FeedbackChipEvent? lastFeedback;
   final String? errorMessage;
 
   MediaItem? get currentCard => deck.isEmpty ? null : deck.first;
@@ -216,6 +304,120 @@ class DeckState {
 
   bool get canQuickSweep => quickSweepCount >= 3;
 
+  List<MediaItem> get popGridBoard => deck.take(4).toList(growable: false);
+
+  List<MediaCluster> get availableClusters {
+    final grouped = <String, List<MediaItem>>{};
+    final isDupMap = <String, bool>{};
+
+    for (final item in deck) {
+      final analysis = item.analysis;
+      if (analysis == null) {
+        continue;
+      }
+      final burstId = analysis.burstGroupId;
+      final dupId = analysis.duplicateGroupId;
+      if (burstId != null && burstId.isNotEmpty) {
+        grouped.putIfAbsent(burstId, () => <MediaItem>[]).add(item);
+        isDupMap[burstId] = false;
+      } else if (dupId != null && dupId.isNotEmpty) {
+        grouped.putIfAbsent(dupId, () => <MediaItem>[]).add(item);
+        isDupMap[dupId] = true;
+      }
+    }
+
+    final clusters = <MediaCluster>[];
+    for (final entry in grouped.entries) {
+      if (entry.value.length < 2) {
+        continue;
+      }
+      final isDup = isDupMap[entry.key] ?? false;
+      final sortedItems = List<MediaItem>.of(entry.value)
+        ..sort((a, b) {
+          final aBest = isDup
+              ? !(a.analysis?.isDuplicate ?? false)
+              : (a.analysis?.isBurstBest ?? false);
+          final bBest = isDup
+              ? !(b.analysis?.isDuplicate ?? false)
+              : (b.analysis?.isBurstBest ?? false);
+          if (aBest != bBest) {
+            return aBest ? -1 : 1;
+          }
+          final aVar = a.analysis?.laplacianVar ?? 0;
+          final bVar = b.analysis?.laplacianVar ?? 0;
+          return bVar.compareTo(aVar);
+        });
+
+      final recommended = <String>{};
+      for (final item in sortedItems) {
+        final isRec = isDup
+            ? !(item.analysis?.isDuplicate ?? false)
+            : (item.analysis?.isBurstBest ?? false);
+        if (isRec) {
+          recommended.add(item.id);
+        }
+      }
+      if (recommended.isEmpty) {
+        recommended.add(sortedItems.first.id);
+      }
+
+      clusters.add(
+        MediaCluster(
+          groupId: entry.key,
+          isDuplicateGroup: isDup,
+          items: sortedItems,
+          recommendedWinnerIds: recommended,
+        ),
+      );
+    }
+
+    clusters.sort((a, b) => b.items.length.compareTo(a.items.length));
+    return clusters;
+  }
+
+  MediaCluster? get activeCluster {
+    final clusters = availableClusters;
+    if (clusters.isEmpty) {
+      return null;
+    }
+    if (activeShowdownGroupId != null) {
+      for (final cluster in clusters) {
+        if (cluster.groupId == activeShowdownGroupId) {
+          return cluster;
+        }
+      }
+    }
+    return clusters.first;
+  }
+
+  List<MediaItem> get bossFightQueue {
+    final heavy = deck
+        .where(
+          (item) =>
+              (item.analysis?.isHeavyHitter ?? false) ||
+              item.isVideo ||
+              item.sizeBytes >= heavyBytesThreshold,
+        )
+        .toList();
+    final source = heavy.isNotEmpty ? heavy : List<MediaItem>.of(deck);
+    source.sort((a, b) {
+      final sizeCompare = b.sizeBytes.compareTo(a.sizeBytes);
+      if (sizeCompare != 0) {
+        return sizeCompare;
+      }
+      return b.createdAt.compareTo(a.createdAt);
+    });
+    return source;
+  }
+
+  int get bossCurrentHpBytes =>
+      (bossTargetBytes - bossDamageBytes).clamp(0, bossTargetBytes);
+
+  double get bossHpFraction =>
+      bossTargetBytes <= 0 ? 0.0 : bossCurrentHpBytes / bossTargetBytes;
+
+  bool get isBossDefeated => bossTargetBytes > 0 && bossCurrentHpBytes == 0;
+
   DeckState copyWith({
     GalleryPermissionStatus? permissionStatus,
     bool? isInitializing,
@@ -230,10 +432,20 @@ class DeckState {
     List<MediaItem>? trashTray,
     List<SwipeHistoryEntry>? undoStack,
     LifetimeStats? lifetimeStats,
+    ProgressionStats? progression,
+    CleanupMode? activeMode,
     DeckSortMode? sortMode,
     bool? smartMlBoostEnabled,
     IndexingProgress? indexingProgress,
     int? indexedPhotoCount,
+    int? currentCombo,
+    Set<String>? popSelectedIds,
+    String? activeShowdownGroupId,
+    bool clearActiveShowdownGroupId = false,
+    Set<String>? showdownWinnerIds,
+    int? bossTargetBytes,
+    int? bossDamageBytes,
+    FeedbackChipEvent? lastFeedback,
     String? errorMessage,
     bool clearError = false,
   }) {
@@ -252,10 +464,21 @@ class DeckState {
       trashTray: trashTray ?? this.trashTray,
       undoStack: undoStack ?? this.undoStack,
       lifetimeStats: lifetimeStats ?? this.lifetimeStats,
+      progression: progression ?? this.progression,
+      activeMode: activeMode ?? this.activeMode,
       sortMode: sortMode ?? this.sortMode,
       smartMlBoostEnabled: smartMlBoostEnabled ?? this.smartMlBoostEnabled,
       indexingProgress: indexingProgress ?? this.indexingProgress,
       indexedPhotoCount: indexedPhotoCount ?? this.indexedPhotoCount,
+      currentCombo: currentCombo ?? this.currentCombo,
+      popSelectedIds: popSelectedIds ?? this.popSelectedIds,
+      activeShowdownGroupId: clearActiveShowdownGroupId
+          ? null
+          : (activeShowdownGroupId ?? this.activeShowdownGroupId),
+      showdownWinnerIds: showdownWinnerIds ?? this.showdownWinnerIds,
+      bossTargetBytes: bossTargetBytes ?? this.bossTargetBytes,
+      bossDamageBytes: bossDamageBytes ?? this.bossDamageBytes,
+      lastFeedback: lastFeedback ?? this.lastFeedback,
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
     );
   }
@@ -266,15 +489,22 @@ class DeckController extends Notifier<DeckState> {
   static const int _minInitialBuffer = 20;
   static const int _prefetchThreshold = 15;
   static const int _tier2LookaheadCount = 25;
+  static const Duration _comboWindow = Duration(seconds: 3);
 
   late GalleryRepository _gallery;
   late ReviewStore _store;
   late GalleryIndexer _indexer;
   late MlSignalProvider _mlProvider;
 
+  /// Authoritative synchronous exclusion set (kept + trashed) preventing repeats.
+  final Set<String> _reviewedIds = <String>{};
+  final Set<String> _bossDamagedIds = <String>{};
+
   int _nextPage = 0;
   int _loadGeneration = 0;
   int _tier2Generation = 0;
+  int _feedbackNonce = 0;
+  DateTime? _lastDecisionAt;
   Future<void>? _tier2InFlight;
   Future<void> _dbChain = Future<void>.value();
 
@@ -288,6 +518,7 @@ class DeckController extends Notifier<DeckState> {
     ref.onDispose(() {
       _loadGeneration += 1;
       _tier2Generation += 1;
+      _tier2InFlight = null;
       _indexer.cancel();
     });
 
@@ -314,6 +545,54 @@ class DeckController extends Notifier<DeckState> {
   /// Waits for queued SQLite writes to finish (useful before assertions/shutdown).
   Future<void> flushPendingWrites() => _dbChain;
 
+  Set<String> _stagedTrashIds() =>
+      state.trashTray.map((item) => item.id).toSet();
+
+  /// Filters out every reviewed or staged photo and deduplicates strictly by media ID.
+  List<MediaItem> _sanitizeDeck(
+    Iterable<MediaItem> candidates, {
+    Set<String>? extraExcluded,
+  }) {
+    final staged = _stagedTrashIds();
+    final seen = <String>{};
+    final result = <MediaItem>[];
+
+    for (final item in candidates) {
+      if (_reviewedIds.contains(item.id) ||
+          staged.contains(item.id) ||
+          (extraExcluded != null && extraExcluded.contains(item.id)) ||
+          !seen.add(item.id)) {
+        continue;
+      }
+      result.add(item);
+    }
+    return result;
+  }
+
+  FeedbackChipEvent _nextFeedback(String text, {required bool isPositive}) {
+    _feedbackNonce += 1;
+    return FeedbackChipEvent(
+      text: text,
+      isPositive: isPositive,
+      nonce: _feedbackNonce,
+    );
+  }
+
+  int _registerDecision({int count = 1}) {
+    final now = DateTime.now();
+    final prev = _lastDecisionAt;
+    final withinWindow = prev != null && now.difference(prev) <= _comboWindow;
+    final nextCombo = withinWindow ? state.currentCombo + count : count;
+    _lastDecisionAt = now;
+
+    if (nextCombo > state.progression.bestCombo) {
+      final updatedProg = state.progression.copyWith(bestCombo: nextCombo);
+      state = state.copyWith(progression: updatedProg);
+      unawaited(_enqueueDb(() => _store.updateBestCombo(nextCombo)));
+    }
+    return nextCombo;
+  }
+
   Future<void> initialize() async {
     state = state.copyWith(isInitializing: true, clearError: true);
     try {
@@ -322,18 +601,25 @@ class DeckController extends Notifier<DeckState> {
         _store.getLifetimeStats(),
         _store.getPreference(ReviewDatabase.prefSmartMlBoost),
         _store.getIndexedAnalysisCount(),
+        _store.getReviewedMediaIds(),
+        _store.getProgressionStats(),
       ]);
       final permission = results[0]! as GalleryPermissionStatus;
       final stats = results[1]! as LifetimeStats;
       final mlPref = results[2] as String?;
       final indexedCount = (results[3] as int?) ?? 0;
+      final reviewedFromDb = results[4]! as Set<String>;
+      final progression = results[5]! as ProgressionStats;
       final mlEnabled = mlPref == null ? true : mlPref != 'false';
+
+      _reviewedIds.addAll(reviewedFromDb);
 
       state = state.copyWith(
         permissionStatus: permission,
         lifetimeStats: stats,
         smartMlBoostEnabled: mlEnabled,
         indexedPhotoCount: indexedCount,
+        progression: progression,
         isInitializing: false,
       );
       if (permission.hasMediaAccess) {
@@ -431,11 +717,17 @@ class DeckController extends Notifier<DeckState> {
     _tier2InFlight = null;
     _indexer.cancel();
     _nextPage = 0;
+    _bossDamagedIds.clear();
 
     state = state.copyWith(
       selectedAlbum: album,
       deck: const <MediaItem>[],
       undoStack: const <SwipeHistoryEntry>[],
+      popSelectedIds: const <String>{},
+      clearActiveShowdownGroupId: true,
+      showdownWinnerIds: const <String>{},
+      bossTargetBytes: 0,
+      bossDamageBytes: 0,
       hasMorePages: true,
       isLoadingAlbum: true,
       isLoadingMore: false,
@@ -444,7 +736,9 @@ class DeckController extends Notifier<DeckState> {
     );
 
     try {
-      final excludedIds = await _loadExcludedIds();
+      final dbReviewed = await _store.getReviewedMediaIds();
+      _reviewedIds.addAll(dbReviewed);
+      final excludedIds = <String>{..._reviewedIds, ..._stagedTrashIds()};
       final loaded = <MediaItem>[];
       var hasMore = true;
 
@@ -487,7 +781,8 @@ class DeckController extends Notifier<DeckState> {
         return item;
       }).toList();
 
-      final sorted = _sortDeck(hydrated, state.sortMode);
+      final sanitized = _sanitizeDeck(hydrated);
+      final sorted = _sortDeck(sanitized, state.sortMode);
 
       state = state.copyWith(
         deck: sorted,
@@ -495,6 +790,10 @@ class DeckController extends Notifier<DeckState> {
         isLoadingAlbum: false,
       );
 
+      _syncShowdownSelection();
+      if (state.activeMode == CleanupMode.bossFight) {
+        _ensureBossTargetInitialized();
+      }
       _startBackgroundIndexing(sorted, generation);
       unawaited(enrichUpcomingTier2());
     } catch (_) {
@@ -510,12 +809,13 @@ class DeckController extends Notifier<DeckState> {
   }
 
   void _startBackgroundIndexing(List<MediaItem> items, int generation) {
-    if (items.isEmpty) {
+    final safeItems = _sanitizeDeck(items);
+    if (safeItems.isEmpty) {
       return;
     }
     unawaited(
       _indexer.indexItems(
-        items: items,
+        items: safeItems,
         onProgress: (progress) {
           if (generation != _loadGeneration) {
             return;
@@ -540,24 +840,26 @@ class DeckController extends Notifier<DeckState> {
       return;
     }
 
-    final updatedDeck = state.deck.map((item) {
+    // Never allow background Tier 1 batches to re-introduce reviewed/staged items.
+    final safeDeck = _sanitizeDeck(state.deck).map((item) {
       final analysis = updates[item.id];
       return analysis != null ? item.copyWith(analysis: analysis) : item;
     }).toList();
 
     final List<MediaItem> nextDeck;
-    if (preserveTopCard && updatedDeck.length > 1) {
+    if (preserveTopCard && safeDeck.length > 1) {
       nextDeck = <MediaItem>[
-        updatedDeck.first,
-        ..._sortDeck(updatedDeck.sublist(1), state.sortMode),
+        safeDeck.first,
+        ..._sortDeck(safeDeck.sublist(1), state.sortMode),
       ];
     } else if (!preserveTopCard) {
-      nextDeck = _sortDeck(updatedDeck, state.sortMode);
+      nextDeck = _sortDeck(safeDeck, state.sortMode);
     } else {
-      nextDeck = updatedDeck;
+      nextDeck = safeDeck;
     }
 
     state = state.copyWith(deck: nextDeck);
+    _syncShowdownSelection();
     unawaited(_refreshIndexedCount());
     unawaited(enrichUpcomingTier2());
   }
@@ -592,7 +894,7 @@ class DeckController extends Notifier<DeckState> {
   }
 
   Future<void> _runTier2Lookahead(int generation) async {
-    final candidates = state.deck
+    final candidates = _sanitizeDeck(state.deck)
         .take(_tier2LookaheadCount)
         .where(
           (item) => item.analysis != null && item.analysis!.tierCompleted < 2,
@@ -602,6 +904,10 @@ class DeckController extends Notifier<DeckState> {
     for (final item in candidates) {
       if (generation != _tier2Generation || !state.smartMlBoostEnabled) {
         break;
+      }
+      if (_reviewedIds.contains(item.id) ||
+          _stagedTrashIds().contains(item.id)) {
+        continue;
       }
       final existing = item.analysis;
       if (existing == null || existing.tierCompleted >= 2) {
@@ -634,7 +940,9 @@ class DeckController extends Notifier<DeckState> {
       if (generation != _tier2Generation) {
         break;
       }
-      final updatedDeck = state.deck.map((deckItem) {
+
+      // Always sanitize against authoritative _reviewedIds + staged trashTray.
+      final updatedDeck = _sanitizeDeck(state.deck).map((deckItem) {
         final nextAnalysis = updatedMap[deckItem.id];
         return nextAnalysis != null
             ? deckItem.copyWith(analysis: nextAnalysis)
@@ -647,6 +955,7 @@ class DeckController extends Notifier<DeckState> {
             ]
           : updatedDeck;
       state = state.copyWith(deck: nextDeck);
+      _syncShowdownSelection();
     }
   }
 
@@ -659,7 +968,7 @@ class DeckController extends Notifier<DeckState> {
       return const <String, AnalysisResult>{};
     }
 
-    final groupItems = state.deck.where((entry) {
+    final groupItems = _sanitizeDeck(state.deck).where((entry) {
       if (entry.id == updatedItem.id) {
         return true;
       }
@@ -702,7 +1011,8 @@ class DeckController extends Notifier<DeckState> {
       final assignment = entry.value;
       final base = analysisById[id]!;
       if (base.isBurstBest == assignment.isBurstBest &&
-          base.isDuplicate == assignment.isDuplicate) {
+          base.isDuplicate == assignment.isDuplicate &&
+          base.duplicateCopyIndex == assignment.duplicateCopyIndex) {
         continue;
       }
       final item = itemById[id]!;
@@ -713,6 +1023,10 @@ class DeckController extends Notifier<DeckState> {
           clearBurstGroupId: assignment.burstGroupId == null,
           isBurstBest: assignment.isBurstBest,
           isDuplicate: assignment.isDuplicate,
+          duplicateGroupId: assignment.duplicateGroupId,
+          clearDuplicateGroupId: assignment.duplicateGroupId == null,
+          duplicateCopyIndex: assignment.duplicateCopyIndex,
+          duplicateCopyCount: assignment.duplicateCopyCount,
         ),
         signals: base.toTier2Signals(),
         now: now,
@@ -723,13 +1037,349 @@ class DeckController extends Notifier<DeckState> {
     return updates;
   }
 
+  // ---------------------------------------------------------------------------
+  // Modes & Gamification Controls
+  // ---------------------------------------------------------------------------
+
+  void setMode(CleanupMode mode) {
+    if (state.activeMode == mode) {
+      return;
+    }
+    state = state.copyWith(
+      activeMode: mode,
+      popSelectedIds: const <String>{},
+    );
+    if (mode == CleanupMode.burstShowdown) {
+      _syncShowdownSelection(forceReset: true);
+    } else if (mode == CleanupMode.bossFight) {
+      _ensureBossTargetInitialized();
+    }
+  }
+
+  void _ensureBossTargetInitialized() {
+    if (state.bossTargetBytes > 0) {
+      return;
+    }
+    final total = state.bossFightQueue.fold<int>(
+      0,
+      (sum, item) => sum + item.sizeBytes,
+    );
+    if (total <= 0) {
+      return;
+    }
+    state = state.copyWith(
+      bossTargetBytes: math.min(DeckState.bossCapBytes, total),
+      bossDamageBytes: 0,
+    );
+  }
+
+  void _syncShowdownSelection({bool forceReset = false}) {
+    final cluster = state.activeCluster;
+    if (cluster == null) {
+      if (state.activeShowdownGroupId != null ||
+          state.showdownWinnerIds.isNotEmpty) {
+        state = state.copyWith(
+          clearActiveShowdownGroupId: true,
+          showdownWinnerIds: const <String>{},
+        );
+      }
+      return;
+    }
+
+    final clusterChanged = state.activeShowdownGroupId != cluster.groupId;
+    final validMembers = cluster.items.map((item) => item.id).toSet();
+    final currentWinners = state.showdownWinnerIds
+        .where(validMembers.contains)
+        .toSet();
+
+    if (forceReset || clusterChanged || currentWinners.isEmpty) {
+      state = state.copyWith(
+        activeShowdownGroupId: cluster.groupId,
+        showdownWinnerIds: Set<String>.of(cluster.recommendedWinnerIds),
+      );
+    } else if (currentWinners.length != state.showdownWinnerIds.length) {
+      state = state.copyWith(showdownWinnerIds: currentWinners);
+    }
+  }
+
+  void scrubToCard(String mediaId) {
+    final index = state.deck.indexWhere((item) => item.id == mediaId);
+    if (index <= 0) {
+      return;
+    }
+    final rotated = <MediaItem>[
+      ...state.deck.sublist(index),
+      ...state.deck.sublist(0, index),
+    ];
+    state = state.copyWith(deck: _sanitizeDeck(rotated));
+  }
+
+  void togglePopSelection(String mediaId) {
+    final boardIds = state.popGridBoard.map((item) => item.id).toSet();
+    if (!boardIds.contains(mediaId)) {
+      return;
+    }
+    final next = Set<String>.of(state.popSelectedIds);
+    if (!next.remove(mediaId)) {
+      next.add(mediaId);
+    }
+    state = state.copyWith(popSelectedIds: next);
+  }
+
+  Future<PopGridCommitResult> commitPopGridBoard() async {
+    final board = state.popGridBoard;
+    if (board.isEmpty) {
+      return const PopGridCommitResult(
+        stagedItems: <MediaItem>[],
+        keptItems: <MediaItem>[],
+      );
+    }
+
+    final poppedIds = state.popSelectedIds;
+    final stagedItems = <MediaItem>[];
+    final keptItems = <MediaItem>[];
+    for (final item in board) {
+      if (poppedIds.contains(item.id)) {
+        stagedItems.add(item);
+      } else {
+        keptItems.add(item);
+      }
+    }
+
+    final boardIds = board.map((item) => item.id).toSet();
+    for (final item in keptItems) {
+      _reviewedIds.add(item.id);
+    }
+
+    final nextDeck = _sanitizeDeck(state.deck, extraExcluded: boardIds);
+    final nextTray = _sortedNewestFirst(<MediaItem>[
+      ...state.trashTray.where((existing) => !boardIds.contains(existing.id)),
+      ...stagedItems,
+    ]);
+    final newUndo = <SwipeHistoryEntry>[
+      ...keptItems.reversed.map(
+        (item) => SwipeHistoryEntry(item: item, action: SwipeActionType.keep),
+      ),
+      ...stagedItems.reversed.map(
+        (item) => SwipeHistoryEntry(item: item, action: SwipeActionType.trash),
+      ),
+    ];
+    final stagedBytes = stagedItems.fold<int>(0, (s, i) => s + i.sizeBytes);
+    final nextCombo = _registerDecision(count: board.length);
+
+    state = state.copyWith(
+      deck: nextDeck,
+      trashTray: nextTray,
+      undoStack: <SwipeHistoryEntry>[...state.undoStack, ...newUndo],
+      popSelectedIds: const <String>{},
+      currentCombo: nextCombo,
+      lastFeedback: stagedItems.isNotEmpty
+          ? _nextFeedback(
+              '+${ByteFormatter.format(stagedBytes)}',
+              isPositive: false,
+            )
+          : _nextFeedback('Vaulted ${keptItems.length}', isPositive: true),
+    );
+
+    if (keptItems.isNotEmpty) {
+      await _enqueueDb(
+        () => _store.markMediaBatch(keptItems, ReviewStatus.kept),
+      );
+    }
+    _syncShowdownSelection();
+    unawaited(loadMoreIfNeeded());
+    unawaited(enrichUpcomingTier2());
+    return PopGridCommitResult(
+      stagedItems: stagedItems,
+      keptItems: keptItems,
+    );
+  }
+
+  void toggleShowdownWinner(String mediaId) {
+    final cluster = state.activeCluster;
+    if (cluster == null) {
+      return;
+    }
+    final memberIds = cluster.items.map((item) => item.id).toSet();
+    if (!memberIds.contains(mediaId)) {
+      return;
+    }
+    final next = Set<String>.of(state.showdownWinnerIds);
+    if (next.contains(mediaId)) {
+      if (next.length <= 1) {
+        return; // Keep at least one winner selected in Showdown.
+      }
+      next.remove(mediaId);
+    } else {
+      next.add(mediaId);
+    }
+    state = state.copyWith(
+      activeShowdownGroupId: cluster.groupId,
+      showdownWinnerIds: next,
+    );
+  }
+
+  Future<ShowdownCommitResult> commitShowdownCluster() async {
+    final cluster = state.activeCluster;
+    if (cluster == null) {
+      return const ShowdownCommitResult(
+        keptItems: <MediaItem>[],
+        stagedItems: <MediaItem>[],
+      );
+    }
+
+    final winners = state.showdownWinnerIds.isEmpty
+        ? cluster.recommendedWinnerIds
+        : state.showdownWinnerIds;
+
+    final keptItems = <MediaItem>[];
+    final stagedItems = <MediaItem>[];
+    for (final item in cluster.items) {
+      if (winners.contains(item.id)) {
+        keptItems.add(item);
+      } else {
+        stagedItems.add(item);
+      }
+    }
+    if (keptItems.isEmpty && cluster.items.isNotEmpty) {
+      keptItems.add(cluster.items.first);
+      stagedItems.remove(cluster.items.first);
+    }
+
+    final clusterIds = cluster.items.map((item) => item.id).toSet();
+    for (final item in keptItems) {
+      _reviewedIds.add(item.id);
+    }
+
+    final nextDeck = _sanitizeDeck(state.deck, extraExcluded: clusterIds);
+    final nextTray = _sortedNewestFirst(<MediaItem>[
+      ...state.trashTray.where((existing) => !clusterIds.contains(existing.id)),
+      ...stagedItems,
+    ]);
+    final newUndo = <SwipeHistoryEntry>[
+      ...keptItems.reversed.map(
+        (item) => SwipeHistoryEntry(item: item, action: SwipeActionType.keep),
+      ),
+      ...stagedItems.reversed.map(
+        (item) => SwipeHistoryEntry(item: item, action: SwipeActionType.trash),
+      ),
+    ];
+    final stagedBytes = stagedItems.fold<int>(0, (s, i) => s + i.sizeBytes);
+    final nextCombo = _registerDecision(count: cluster.items.length);
+
+    state = state.copyWith(
+      deck: nextDeck,
+      trashTray: nextTray,
+      undoStack: <SwipeHistoryEntry>[...state.undoStack, ...newUndo],
+      clearActiveShowdownGroupId: true,
+      showdownWinnerIds: const <String>{},
+      currentCombo: nextCombo,
+      lastFeedback: stagedItems.isNotEmpty
+          ? _nextFeedback(
+              '+${ByteFormatter.format(stagedBytes)}',
+              isPositive: false,
+            )
+          : _nextFeedback('Kept ${keptItems.length}', isPositive: true),
+    );
+
+    if (keptItems.isNotEmpty) {
+      await _enqueueDb(
+        () => _store.markMediaBatch(keptItems, ReviewStatus.kept),
+      );
+    }
+    _syncShowdownSelection(forceReset: true);
+    unawaited(loadMoreIfNeeded());
+    unawaited(enrichUpcomingTier2());
+    return ShowdownCommitResult(
+      keptItems: keptItems,
+      stagedItems: stagedItems,
+    );
+  }
+
+  /// Stages an arbitrary item (used by Boss Fight, Light Table, and tests).
+  MediaItem? stageItem(MediaItem item, {bool fromBossFight = false}) {
+    final nextDeck = _sanitizeDeck(state.deck, extraExcluded: <String>{item.id});
+    final nextTray = _sortedNewestFirst(<MediaItem>[
+      ...state.trashTray.where((existing) => existing.id != item.id),
+      item,
+    ]);
+    final nextUndo = <SwipeHistoryEntry>[
+      ...state.undoStack,
+      SwipeHistoryEntry(
+        item: item,
+        action: SwipeActionType.trash,
+        fromBossFight: fromBossFight,
+      ),
+    ];
+    final nextCombo = _registerDecision();
+    var nextBossTarget = state.bossTargetBytes;
+    var nextBossDamage = state.bossDamageBytes;
+    if (fromBossFight) {
+      if (nextBossTarget <= 0) {
+        final total = state.bossFightQueue.fold<int>(
+          0,
+          (sum, entry) => sum + entry.sizeBytes,
+        );
+        nextBossTarget = math.min(DeckState.bossCapBytes, total);
+      }
+      if (_bossDamagedIds.add(item.id)) {
+        nextBossDamage += item.sizeBytes;
+      }
+    }
+
+    final feedbackText = fromBossFight
+        ? '-${ByteFormatter.format(item.sizeBytes)}'
+        : '+${ByteFormatter.format(item.sizeBytes)}';
+
+    state = state.copyWith(
+      deck: nextDeck,
+      trashTray: nextTray,
+      undoStack: nextUndo,
+      currentCombo: nextCombo,
+      bossTargetBytes: nextBossTarget,
+      bossDamageBytes: nextBossDamage,
+      lastFeedback: _nextFeedback(feedbackText, isPositive: false),
+    );
+    _syncShowdownSelection();
+    unawaited(loadMoreIfNeeded());
+    unawaited(enrichUpcomingTier2());
+    return item;
+  }
+
+  /// Permanently marks an arbitrary item as kept in memory AND SQLite.
+  Future<MediaItem?> keepItem(MediaItem item) async {
+    // Authoritative synchronous guard BEFORE any async write.
+    _reviewedIds.add(item.id);
+    final nextDeck = _sanitizeDeck(state.deck, extraExcluded: <String>{item.id});
+    final nextUndo = <SwipeHistoryEntry>[
+      ...state.undoStack,
+      SwipeHistoryEntry(item: item, action: SwipeActionType.keep),
+    ];
+    final nextCombo = _registerDecision();
+
+    state = state.copyWith(
+      deck: nextDeck,
+      undoStack: nextUndo,
+      currentCombo: nextCombo,
+      lastFeedback: _nextFeedback('Vaulted', isPositive: true),
+    );
+    _syncShowdownSelection();
+
+    await _enqueueDb(
+      () => _store.markMedia(item.id, ReviewStatus.kept, item.sizeBytes),
+    );
+    unawaited(loadMoreIfNeeded());
+    unawaited(enrichUpcomingTier2());
+    return item;
+  }
+
   void setSortMode(DeckSortMode mode) {
     if (state.sortMode == mode) {
       return;
     }
     state = state.copyWith(
       sortMode: mode,
-      deck: _sortDeck(state.deck, mode),
+      deck: _sortDeck(_sanitizeDeck(state.deck), mode),
     );
     unawaited(enrichUpcomingTier2());
   }
@@ -765,7 +1415,7 @@ class DeckController extends Notifier<DeckState> {
     _indexer.cancel();
     await _enqueueDb(_store.clearMediaAnalysis);
 
-    final clearedDeck = state.deck
+    final clearedDeck = _sanitizeDeck(state.deck)
         .map((item) => item.copyWith(clearAnalysis: true))
         .toList();
     state = state.copyWith(
@@ -785,9 +1435,7 @@ class DeckController extends Notifier<DeckState> {
       return const <MediaItem>[];
     }
     final junkIds = junkItems.map((item) => item.id).toSet();
-    final nextDeck = state.deck
-        .where((item) => !junkIds.contains(item.id))
-        .toList();
+    final nextDeck = _sanitizeDeck(state.deck, extraExcluded: junkIds);
     final nextTray = _sortedNewestFirst(<MediaItem>[
       ...state.trashTray.where((existing) => !junkIds.contains(existing.id)),
       ...junkItems,
@@ -795,25 +1443,23 @@ class DeckController extends Notifier<DeckState> {
     final addedUndoEntries = junkItems.reversed.map(
       (item) => SwipeHistoryEntry(item: item, action: SwipeActionType.trash),
     );
-    final nextUndo = <SwipeHistoryEntry>[
-      ...state.undoStack,
-      ...addedUndoEntries,
-    ];
+    final sweptBytes = junkItems.fold<int>(0, (s, i) => s + i.sizeBytes);
+    final nextCombo = _registerDecision(count: junkItems.length);
 
     state = state.copyWith(
       deck: nextDeck,
       trashTray: nextTray,
-      undoStack: nextUndo,
+      undoStack: <SwipeHistoryEntry>[...state.undoStack, ...addedUndoEntries],
+      currentCombo: nextCombo,
+      lastFeedback: _nextFeedback(
+        '+${ByteFormatter.format(sweptBytes)}',
+        isPositive: false,
+      ),
     );
+    _syncShowdownSelection();
     unawaited(loadMoreIfNeeded());
     unawaited(enrichUpcomingTier2());
     return junkItems;
-  }
-
-  Future<Set<String>> _loadExcludedIds() async {
-    final reviewed = await _store.getReviewedMediaIds();
-    final staged = state.trashTray.map((item) => item.id);
-    return <String>{...reviewed, ...staged};
   }
 
   Future<void> loadMoreIfNeeded() async {
@@ -830,10 +1476,13 @@ class DeckController extends Notifier<DeckState> {
     state = state.copyWith(isLoadingMore: true);
 
     try {
-      final excludedIds = await _loadExcludedIds();
-      for (final item in state.deck) {
-        excludedIds.add(item.id);
-      }
+      final dbReviewed = await _store.getReviewedMediaIds();
+      _reviewedIds.addAll(dbReviewed);
+      final excludedIds = <String>{
+        ..._reviewedIds,
+        ..._stagedTrashIds(),
+        ...state.deck.map((item) => item.id),
+      };
 
       final appended = <MediaItem>[];
       var hasMore = state.hasMorePages;
@@ -877,7 +1526,7 @@ class DeckController extends Notifier<DeckState> {
         return item;
       }).toList();
 
-      final combined = <MediaItem>[...state.deck, ...hydrated];
+      final combined = _sanitizeDeck(<MediaItem>[...state.deck, ...hydrated]);
       final nextDeck = combined.length > 1
           ? <MediaItem>[
               combined.first,
@@ -891,6 +1540,7 @@ class DeckController extends Notifier<DeckState> {
         isLoadingMore: false,
       );
 
+      _syncShowdownSelection();
       _startBackgroundIndexing(nextDeck, generation);
       unawaited(enrichUpcomingTier2());
     } catch (_) {
@@ -906,25 +1556,7 @@ class DeckController extends Notifier<DeckState> {
     if (state.deck.isEmpty) {
       return null;
     }
-    final item = state.deck.first;
-    final nextDeck = state.deck.sublist(1);
-    final nextTray = _sortedNewestFirst(<MediaItem>[
-      ...state.trashTray.where((existing) => existing.id != item.id),
-      item,
-    ]);
-    final nextUndo = <SwipeHistoryEntry>[
-      ...state.undoStack,
-      SwipeHistoryEntry(item: item, action: SwipeActionType.trash),
-    ];
-
-    state = state.copyWith(
-      deck: nextDeck,
-      trashTray: nextTray,
-      undoStack: nextUndo,
-    );
-    unawaited(loadMoreIfNeeded());
-    unawaited(enrichUpcomingTier2());
-    return item;
+    return stageItem(state.deck.first);
   }
 
   /// Marks the top photo as kept in SQLite and advances the deck.
@@ -932,24 +1564,7 @@ class DeckController extends Notifier<DeckState> {
     if (state.deck.isEmpty) {
       return null;
     }
-    final item = state.deck.first;
-    final nextDeck = state.deck.sublist(1);
-    final nextUndo = <SwipeHistoryEntry>[
-      ...state.undoStack,
-      SwipeHistoryEntry(item: item, action: SwipeActionType.keep),
-    ];
-
-    state = state.copyWith(
-      deck: nextDeck,
-      undoStack: nextUndo,
-    );
-
-    await _enqueueDb(
-      () => _store.markMedia(item.id, ReviewStatus.kept, item.sizeBytes),
-    );
-    unawaited(loadMoreIfNeeded());
-    unawaited(enrichUpcomingTier2());
-    return item;
+    return keepItem(state.deck.first);
   }
 
   /// Moves the top photo to the end of the current session without writing to SQLite.
@@ -958,7 +1573,7 @@ class DeckController extends Notifier<DeckState> {
       return null;
     }
     final item = state.deck.first;
-    final nextDeck = <MediaItem>[...state.deck.sublist(1), item];
+    final nextDeck = _sanitizeDeck(<MediaItem>[...state.deck.sublist(1), item]);
     final nextUndo = <SwipeHistoryEntry>[
       ...state.undoStack,
       SwipeHistoryEntry(item: item, action: SwipeActionType.skip),
@@ -972,41 +1587,53 @@ class DeckController extends Notifier<DeckState> {
     return item;
   }
 
-  /// Reverts the last swipe action (supports multi-step undo across trash, keep, skip).
+  /// Reverts the last action (supports multi-step undo across trash, keep, skip, and all modes).
   Future<SwipeHistoryEntry?> undo() async {
     if (state.undoStack.isEmpty) {
       return null;
     }
     final entry = state.undoStack.last;
     final nextUndo = state.undoStack.sublist(0, state.undoStack.length - 1);
-    final filteredDeck = state.deck
-        .where((existing) => existing.id != entry.item.id)
-        .toList();
-    final nextDeck = <MediaItem>[entry.item, ...filteredDeck];
 
     switch (entry.action) {
       case SwipeActionType.trash:
         final nextTray = state.trashTray
             .where((existing) => existing.id != entry.item.id)
             .toList();
+        var nextBossDamage = state.bossDamageBytes;
+        if (entry.fromBossFight && _bossDamagedIds.remove(entry.item.id)) {
+          nextBossDamage = math.max(0, nextBossDamage - entry.item.sizeBytes);
+        }
+        final filteredDeck = _sanitizeDeck(
+          state.deck.where((existing) => existing.id != entry.item.id),
+        );
         state = state.copyWith(
-          deck: nextDeck,
+          deck: <MediaItem>[entry.item, ...filteredDeck],
           trashTray: nextTray,
           undoStack: nextUndo,
+          bossDamageBytes: nextBossDamage,
         );
       case SwipeActionType.keep:
+        _reviewedIds.remove(entry.item.id);
+        final filteredDeck = _sanitizeDeck(
+          state.deck.where((existing) => existing.id != entry.item.id),
+        );
         state = state.copyWith(
-          deck: nextDeck,
+          deck: <MediaItem>[entry.item, ...filteredDeck],
           undoStack: nextUndo,
         );
         await _enqueueDb(() => _store.deleteReviewedMedia(entry.item.id));
       case SwipeActionType.skip:
+        final filteredDeck = _sanitizeDeck(
+          state.deck.where((existing) => existing.id != entry.item.id),
+        );
         state = state.copyWith(
-          deck: nextDeck,
+          deck: <MediaItem>[entry.item, ...filteredDeck],
           undoStack: nextUndo,
         );
     }
 
+    _syncShowdownSelection();
     return entry;
   }
 
@@ -1020,9 +1647,13 @@ class DeckController extends Notifier<DeckState> {
     final nextTray = state.trashTray
         .where((entry) => entry.id != item.id)
         .toList();
-    final filteredDeck = state.deck
-        .where((entry) => entry.id != item.id)
-        .toList();
+    var nextBossDamage = state.bossDamageBytes;
+    if (_bossDamagedIds.remove(item.id)) {
+      nextBossDamage = math.max(0, nextBossDamage - item.sizeBytes);
+    }
+    final filteredDeck = _sanitizeDeck(
+      state.deck.where((entry) => entry.id != item.id),
+    );
     final nextDeck = <MediaItem>[item, ...filteredDeck];
     final nextUndo = state.undoStack
         .where(
@@ -1036,7 +1667,9 @@ class DeckController extends Notifier<DeckState> {
       trashTray: nextTray,
       deck: nextDeck,
       undoStack: nextUndo,
+      bossDamageBytes: nextBossDamage,
     );
+    _syncShowdownSelection();
   }
 
   /// Sends all staged items to Android's 30-day Recycle Bin in ONE native batch call.
@@ -1104,6 +1737,8 @@ class DeckController extends Notifier<DeckState> {
 
     final confirmedIds = trashedItems.map((item) => item.id).toList();
     final confirmedIdSet = confirmedIds.toSet();
+    _reviewedIds.addAll(confirmedIdSet);
+
     final remainingItems = state.trashTray
         .where((item) => !confirmedIdSet.contains(item.id))
         .toList();
@@ -1112,15 +1747,21 @@ class DeckController extends Notifier<DeckState> {
       (sum, item) => sum + item.sizeBytes,
     );
 
-    final updatedStats = await _enqueueDb<LifetimeStats>(() async {
-      await _store.markMediaBatch(trashedItems, ReviewStatus.trashed);
-      await _store.recordCleanup(
-        deletedCount: trashedItems.length,
-        freedBytes: freedBytes,
-      );
-      return _store.getLifetimeStats();
-    });
+    final commitData = await _enqueueDb<(LifetimeStats, ProgressionStats)>(
+      () async {
+        await _store.markMediaBatch(trashedItems, ReviewStatus.trashed);
+        await _store.recordCleanup(
+          deletedCount: trashedItems.length,
+          freedBytes: freedBytes,
+        );
+        final stats = await _store.getLifetimeStats();
+        final progression = await _store.recordCleanupStreak();
+        return (stats, progression);
+      },
+    );
 
+    final updatedStats = commitData.$1;
+    final updatedProgression = commitData.$2;
     final nextUndo = state.undoStack
         .where((entry) => !confirmedIdSet.contains(entry.item.id))
         .toList();
@@ -1130,6 +1771,7 @@ class DeckController extends Notifier<DeckState> {
       freedBytes: freedBytes,
       lifetimeStats: updatedStats,
       remainingInTray: remainingItems.length,
+      progression: updatedProgression,
     );
 
     final decrementedAlbums = state.albums.map((album) {
@@ -1162,6 +1804,7 @@ class DeckController extends Notifier<DeckState> {
       trashTray: remainingItems,
       undoStack: nextUndo,
       lifetimeStats: updatedStats,
+      progression: updatedProgression,
       albums: decrementedAlbums,
       selectedAlbum: nextSelected,
       isCommittingTrash: false,
@@ -1175,6 +1818,7 @@ class DeckController extends Notifier<DeckState> {
   }
 
   Future<void> resetReviewedHistory() async {
+    _reviewedIds.clear();
     await _enqueueDb(_store.resetReviewedHistory);
     final album = state.selectedAlbum;
     if (album != null) {

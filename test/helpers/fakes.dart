@@ -92,6 +92,7 @@ class FakeReviewStore implements ReviewStore {
   final List<CleanupHistoryEntry> cleanupHistory = <CleanupHistoryEntry>[];
   final Map<String, AnalysisResult> analyses = <String, AnalysisResult>{};
   final Map<String, String> preferences = <String, String>{};
+  ProgressionStats progression = ProgressionStats.empty;
 
   @override
   Future<Set<String>> getKeptMediaIds() async {
@@ -200,6 +201,42 @@ class FakeReviewStore implements ReviewStore {
   @override
   Future<void> setPreference(String key, String value) async {
     preferences[key] = value;
+  }
+
+  @override
+  Future<ProgressionStats> getProgressionStats() async => progression;
+
+  @override
+  Future<ProgressionStats> recordCleanupStreak({DateTime? completedAt}) async {
+    final now = completedAt ?? DateTime.now();
+    final today = DateTime(now.year, now.month, now.day);
+    final key =
+        '${today.year.toString().padLeft(4, '0')}-${today.month.toString().padLeft(2, '0')}-${today.day.toString().padLeft(2, '0')}';
+    var nextStreak = 1;
+    final last = progression.lastCleanupDate;
+    if (last != null) {
+      final parsed = DateTime.tryParse(last);
+      if (parsed != null) {
+        final diff = today.difference(DateTime(parsed.year, parsed.month, parsed.day)).inDays;
+        if (diff <= 0) {
+          nextStreak = progression.dailyStreak <= 0 ? 1 : progression.dailyStreak;
+        } else if (diff == 1) {
+          nextStreak = progression.dailyStreak + 1;
+        }
+      }
+    }
+    progression = progression.copyWith(
+      dailyStreak: nextStreak,
+      lastCleanupDate: key,
+    );
+    return progression;
+  }
+
+  @override
+  Future<void> updateBestCombo(int combo) async {
+    if (combo > progression.bestCombo) {
+      progression = progression.copyWith(bestCombo: combo);
+    }
   }
 }
 

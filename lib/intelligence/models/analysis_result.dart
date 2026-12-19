@@ -16,6 +16,9 @@ class AnalysisResult {
     this.burstGroupId,
     this.isBurstBest = false,
     this.isDuplicate = false,
+    this.duplicateGroupId,
+    this.duplicateCopyIndex = 0,
+    this.duplicateCopyCount = 0,
     this.isHeavyHitter = false,
     this.faceCount = 0,
     this.eyesOpenProb,
@@ -32,6 +35,10 @@ class AnalysisResult {
   final String? burstGroupId;
   final bool isBurstBest;
   final bool isDuplicate;
+  /// In-memory duplicate cluster metadata for transparent "Copy X/Y" badges.
+  final String? duplicateGroupId;
+  final int duplicateCopyIndex;
+  final int duplicateCopyCount;
   final bool isHeavyHitter;
   final int faceCount;
   final double? eyesOpenProb;
@@ -44,7 +51,14 @@ class AnalysisResult {
 
   CullScoreTier get scoreTier => CullScoreTier.fromScore(cullScore);
 
-  String get badgeLabel => primaryBadge.labelFor(laplacianVar: laplacianVar);
+  String get badgeLabel {
+    if (primaryBadge == CullBadge.duplicate &&
+        duplicateCopyCount >= 2 &&
+        duplicateCopyIndex >= 2) {
+      return 'Duplicate · Copy $duplicateCopyIndex/$duplicateCopyCount';
+    }
+    return primaryBadge.labelFor(laplacianVar: laplacianVar);
+  }
 
   bool get shouldDisplayPill =>
       primaryBadge.isVisible ||
@@ -63,6 +77,10 @@ class AnalysisResult {
     bool clearBurstGroupId = false,
     bool? isBurstBest,
     bool? isDuplicate,
+    String? duplicateGroupId,
+    bool clearDuplicateGroupId = false,
+    int? duplicateCopyIndex,
+    int? duplicateCopyCount,
     bool? isHeavyHitter,
     int? faceCount,
     double? eyesOpenProb,
@@ -86,6 +104,11 @@ class AnalysisResult {
           clearBurstGroupId ? null : (burstGroupId ?? this.burstGroupId),
       isBurstBest: isBurstBest ?? this.isBurstBest,
       isDuplicate: isDuplicate ?? this.isDuplicate,
+      duplicateGroupId: clearDuplicateGroupId
+          ? null
+          : (duplicateGroupId ?? this.duplicateGroupId),
+      duplicateCopyIndex: duplicateCopyIndex ?? this.duplicateCopyIndex,
+      duplicateCopyCount: duplicateCopyCount ?? this.duplicateCopyCount,
       isHeavyHitter: isHeavyHitter ?? this.isHeavyHitter,
       faceCount: faceCount ?? this.faceCount,
       eyesOpenProb:
@@ -164,6 +187,9 @@ class AnalysisResult {
         other.burstGroupId == burstGroupId &&
         other.isBurstBest == isBurstBest &&
         other.isDuplicate == isDuplicate &&
+        other.duplicateGroupId == duplicateGroupId &&
+        other.duplicateCopyIndex == duplicateCopyIndex &&
+        other.duplicateCopyCount == duplicateCopyCount &&
         other.isHeavyHitter == isHeavyHitter &&
         other.faceCount == faceCount &&
         other.eyesOpenProb == eyesOpenProb &&
@@ -176,7 +202,7 @@ class AnalysisResult {
   }
 
   @override
-  int get hashCode => Object.hash(
+  int get hashCode => Object.hashAll(<Object?>[
     mediaId,
     modifiedAt,
     dHash,
@@ -186,6 +212,9 @@ class AnalysisResult {
     burstGroupId,
     isBurstBest,
     isDuplicate,
+    duplicateGroupId,
+    duplicateCopyIndex,
+    duplicateCopyCount,
     isHeavyHitter,
     faceCount,
     eyesOpenProb,
@@ -195,5 +224,5 @@ class AnalysisResult {
     primaryBadge,
     tierCompleted,
     analyzedAt,
-  );
+  ]);
 }

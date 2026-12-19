@@ -1,8 +1,9 @@
-import 'package:material_ui/material_ui.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
 
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/byte_formatter.dart';
+import '../../core/utils/rank_calculator.dart';
 import '../deck/deck_controller.dart';
 
 class SettingsSheet extends ConsumerWidget {
@@ -11,6 +12,7 @@ class SettingsSheet extends ConsumerWidget {
   static Future<void> show(BuildContext context) {
     return showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       backgroundColor: AppColors.surface,
       builder: (_) => const SettingsSheet(),
     );
@@ -30,8 +32,8 @@ class SettingsSheet extends ConsumerWidget {
             ),
           ),
           content: const Text(
-            'Previously kept photos will show up in your swipe deck again. '
-            'Your lifetime reclaimed storage stats will be kept.',
+            'Previously kept photos will show up in your deck again. '
+            'Your lifetime reclaimed storage stats and rank will be kept.',
             style: TextStyle(
               fontSize: 14,
               height: 1.4,
@@ -72,7 +74,9 @@ class SettingsSheet extends ConsumerWidget {
     Navigator.of(context).pop();
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
-        content: Text('Reviewed history cleared. Previously kept photos restored to decks.'),
+        content: Text(
+          'Reviewed history cleared. Previously kept photos restored to decks.',
+        ),
       ),
     );
   }
@@ -143,12 +147,16 @@ class SettingsSheet extends ConsumerWidget {
     final stats = ref.watch(
       deckControllerProvider.select((state) => state.lifetimeStats),
     );
+    final progression = ref.watch(
+      deckControllerProvider.select((state) => state.progression),
+    );
     final smartMlBoost = ref.watch(
       deckControllerProvider.select((state) => state.smartMlBoostEnabled),
     );
     final indexedCount = ref.watch(
       deckControllerProvider.select((state) => state.indexedPhotoCount),
     );
+    final rankProgress = RankCalculator.evaluate(stats.totalFreedBytes);
 
     return Container(
       decoration: const BoxDecoration(
@@ -162,7 +170,7 @@ class SettingsSheet extends ConsumerWidget {
       ),
       child: SafeArea(
         top: false,
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(22, 12, 22, 24),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -178,51 +186,108 @@ class SettingsSheet extends ConsumerWidget {
                   ),
                 ),
               ),
-              const SizedBox(height: 18),
+              const SizedBox(height: 16),
               const Text(
-                'Settings',
+                'Settings & Rank',
                 style: TextStyle(
                   fontSize: 20,
                   fontWeight: FontWeight.w700,
-                  letterSpacing: -0.3,
                   color: AppColors.textPrimary,
                 ),
               ),
-              const SizedBox(height: 18),
+              const SizedBox(height: 14),
               Container(
-                padding: const EdgeInsets.all(18),
+                padding: const EdgeInsets.all(16),
                 decoration: BoxDecoration(
                   color: AppColors.background,
                   borderRadius: BorderRadius.circular(20),
                   border: Border.all(color: AppColors.border),
                 ),
-                child: Row(
+                child: Column(
                   children: <Widget>[
-                    Expanded(
-                      child: _StatColumn(
-                        label: 'Photos Cleared',
-                        value: '${stats.totalCleared}',
+                    Row(
+                      children: <Widget>[
+                        const Icon(
+                          Icons.workspace_premium_rounded,
+                          color: AppColors.skip,
+                          size: 20,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            rankProgress.currentRank.name,
+                            style: const TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w700,
+                              color: AppColors.textPrimary,
+                            ),
+                          ),
+                        ),
+                        Text(
+                          rankProgress.isMaxRank
+                              ? 'MAX'
+                              : '${ByteFormatter.format(rankProgress.bytesToNext)} left',
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            color: AppColors.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(5),
+                      child: SizedBox(
+                        height: 6,
+                        child: LinearProgressIndicator(
+                          value: rankProgress.progress,
+                          backgroundColor: AppColors.surfaceElevated,
+                          valueColor: const AlwaysStoppedAnimation<Color>(
+                            AppColors.keep,
+                          ),
+                        ),
                       ),
                     ),
-                    Container(
-                      width: 1,
-                      height: 38,
-                      color: AppColors.border,
-                    ),
-                    Expanded(
-                      child: _StatColumn(
-                        label: 'Storage Reclaimed',
-                        value: ByteFormatter.format(stats.totalFreedBytes),
-                      ),
+                    const SizedBox(height: 14),
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: _StatColumn(
+                            label: 'Cleared',
+                            value: '${stats.totalCleared}',
+                          ),
+                        ),
+                        Container(width: 1, height: 34, color: AppColors.border),
+                        Expanded(
+                          child: _StatColumn(
+                            label: 'Reclaimed',
+                            value: ByteFormatter.format(stats.totalFreedBytes),
+                          ),
+                        ),
+                        Container(width: 1, height: 34, color: AppColors.border),
+                        Expanded(
+                          child: _StatColumn(
+                            label: 'Streak',
+                            value: '${progression.dailyStreak}d',
+                          ),
+                        ),
+                        Container(width: 1, height: 34, color: AppColors.border),
+                        Expanded(
+                          child: _StatColumn(
+                            label: 'Best Combo',
+                            value: '${progression.bestCombo}x',
+                          ),
+                        ),
+                      ],
                     ),
                   ],
                 ),
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 12),
               Container(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 16,
-                  vertical: 13,
+                  vertical: 12,
                 ),
                 decoration: BoxDecoration(
                   color: AppColors.keep.withValues(alpha: 0.08),
@@ -241,9 +306,9 @@ class SettingsSheet extends ConsumerWidget {
                     SizedBox(width: 10),
                     Expanded(
                       child: Text(
-                        '100% offline • No internet permission • No ads',
+                        '100% offline • Zero internet permission • Zero ads',
                         style: TextStyle(
-                          fontSize: 12.5,
+                          fontSize: 12,
                           fontWeight: FontWeight.w500,
                           color: AppColors.textPrimary,
                         ),
@@ -252,7 +317,7 @@ class SettingsSheet extends ConsumerWidget {
                   ],
                 ),
               ),
-              const SizedBox(height: 16),
+              const SizedBox(height: 12),
               Container(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 16,
@@ -353,7 +418,7 @@ class SettingsSheet extends ConsumerWidget {
                   child: Container(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 16,
-                      vertical: 15,
+                      vertical: 14,
                     ),
                     decoration: BoxDecoration(
                       borderRadius: BorderRadius.circular(18),
@@ -374,7 +439,7 @@ class SettingsSheet extends ConsumerWidget {
                               Text(
                                 'Reset Reviewed History',
                                 style: TextStyle(
-                                  fontSize: 15,
+                                  fontSize: 14.5,
                                   fontWeight: FontWeight.w600,
                                   color: AppColors.textPrimary,
                                 ),
@@ -383,7 +448,7 @@ class SettingsSheet extends ConsumerWidget {
                               Text(
                                 'Re-scan photos you previously kept',
                                 style: TextStyle(
-                                  fontSize: 12.5,
+                                  fontSize: 12,
                                   color: AppColors.textSecondary,
                                 ),
                               ),
@@ -422,19 +487,20 @@ class _StatColumn extends StatelessWidget {
       children: <Widget>[
         Text(
           value,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: const TextStyle(
-            fontSize: 22,
+            fontSize: 15.5,
             fontWeight: FontWeight.w700,
-            letterSpacing: -0.5,
             color: AppColors.textPrimary,
           ),
         ),
-        const SizedBox(height: 4),
+        const SizedBox(height: 3),
         Text(
           label,
           textAlign: TextAlign.center,
           style: const TextStyle(
-            fontSize: 12,
+            fontSize: 10.5,
             color: AppColors.textSecondary,
           ),
         ),

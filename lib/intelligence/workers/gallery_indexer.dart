@@ -308,6 +308,10 @@ class GalleryIndexer {
         clearBurstGroupId: assignment.burstGroupId == null,
         isBurstBest: assignment.isBurstBest,
         isDuplicate: assignment.isDuplicate,
+        duplicateGroupId: assignment.duplicateGroupId,
+        clearDuplicateGroupId: assignment.duplicateGroupId == null,
+        duplicateCopyIndex: assignment.duplicateCopyIndex,
+        duplicateCopyCount: assignment.duplicateCopyCount,
         cullScore: scored.cullScore,
         primaryBadge: scored.primaryBadge,
       );
