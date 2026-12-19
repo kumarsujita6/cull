@@ -2,13 +2,16 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
+import 'package:cull/data/models/image_tier.dart';
 import 'package:cull/data/models/media_item.dart';
 import 'package:cull/data/models/review_status.dart';
 import 'package:cull/data/models/session_summary.dart';
 import 'package:cull/data/repositories/gallery_repository.dart';
 import 'package:cull/data/repositories/review_database.dart';
 import 'package:cull/intelligence/models/analysis_result.dart';
+import 'package:cull/intelligence/models/preference_weight.dart';
 import 'package:cull/intelligence/models/tier2_signals.dart';
+import 'package:cull/intelligence/workers/embedding_provider.dart';
 import 'package:cull/intelligence/workers/gallery_indexer.dart';
 import 'package:cull/intelligence/workers/ml_signal_provider.dart';
 import 'package:cull/intelligence/workers/tier1_isolate_worker.dart';
@@ -33,6 +36,7 @@ class FakeGalleryRepository implements GalleryRepository {
   Future<List<String>> Function(List<MediaItem> items)? onMoveToTrash;
   int moveToTrashCallCount = 0;
   List<MediaItem> lastTrashRequest = const <MediaItem>[];
+  final List<(String, ImageTier)> tieredRequests = <(String, ImageTier)>[];
 
   @override
   Future<GalleryPermissionStatus> getPermissionStatus() async =>
@@ -70,7 +74,19 @@ class FakeGalleryRepository implements GalleryRepository {
     String mediaId, {
     int width = 900,
     int height = 1200,
+    int quality = 85,
   }) async => kTestPngBytes;
+
+  @override
+  Future<Uint8List?> getTieredImageBytes(
+    String mediaId, {
+    required ImageTier tier,
+    int originalWidth = 0,
+    int originalHeight = 0,
+  }) async {
+    tieredRequests.add((mediaId, tier));
+    return kTestPngBytes;
+  }
 
   @override
   Future<File?> getMediaFile(String mediaId) async => null;
@@ -92,6 +108,8 @@ class FakeReviewStore implements ReviewStore {
   final List<CleanupHistoryEntry> cleanupHistory = <CleanupHistoryEntry>[];
   final Map<String, AnalysisResult> analyses = <String, AnalysisResult>{};
   final Map<String, String> preferences = <String, String>{};
+  final Map<String, PreferenceWeight> preferenceWeights =
+      <String, PreferenceWeight>{};
   ProgressionStats progression = ProgressionStats.empty;
 
   @override
@@ -217,9 +235,13 @@ class FakeReviewStore implements ReviewStore {
     if (last != null) {
       final parsed = DateTime.tryParse(last);
       if (parsed != null) {
-        final diff = today.difference(DateTime(parsed.year, parsed.month, parsed.day)).inDays;
+        final diff = today
+            .difference(DateTime(parsed.year, parsed.month, parsed.day))
+            .inDays;
         if (diff <= 0) {
-          nextStreak = progression.dailyStreak <= 0 ? 1 : progression.dailyStreak;
+          nextStreak = progression.dailyStreak <= 0
+              ? 1
+              : progression.dailyStreak;
         } else if (diff == 1) {
           nextStreak = progression.dailyStreak + 1;
         }
@@ -237,6 +259,22 @@ class FakeReviewStore implements ReviewStore {
     if (combo > progression.bestCombo) {
       progression = progression.copyWith(bestCombo: combo);
     }
+  }
+
+  @override
+  Future<Map<String, PreferenceWeight>> getAllPreferenceWeights() async =>
+      Map<String, PreferenceWeight>.of(preferenceWeights);
+
+  @override
+  Future<void> upsertPreferenceWeights(List<PreferenceWeight> weights) async {
+    for (final entry in weights) {
+      preferenceWeights[entry.featureKey] = entry;
+    }
+  }
+
+  @override
+  Future<void> clearPreferenceWeights() async {
+    preferenceWeights.clear();
   }
 }
 
@@ -266,14 +304,46 @@ class FakeMlSignalProvider implements MlSignalProvider {
   }
 }
 
+class FakeEmbeddingProvider implements EmbeddingProvider {
+  FakeEmbeddingProvider({
+    this.status = EmbeddingEngineStatus.liteFallback,
+    this.vector,
+  });
+
+  final EmbeddingEngineStatus status;
+  final Int8List? vector;
+  bool disposed = false;
+  int callCount = 0;
+
+  @override
+  EmbeddingEngineStatus get engineStatus => status;
+
+  @override
+  Future<void> initialize() async {}
+
+  @override
+  Future<Int8List?> embed(Uint8List thumbnailBytes) async {
+    callCount += 1;
+    return vector;
+  }
+
+  @override
+  Future<void> dispose() async {
+    disposed = true;
+  }
+}
+
 GalleryIndexer createNoopIndexer({
   required GalleryRepository gallery,
   required ReviewStore store,
+  EmbeddingProvider? embeddingProvider,
 }) {
   return GalleryIndexer(
     gallery: gallery,
     store: store,
+    embeddingProvider: embeddingProvider,
     yieldDelay: Duration.zero,
+    neuralYieldDelay: Duration.zero,
     tier1Runner: (batch) async => batch
         .map(
           (item) => Tier1WorkOutput(mediaId: item.mediaId, metrics: null),

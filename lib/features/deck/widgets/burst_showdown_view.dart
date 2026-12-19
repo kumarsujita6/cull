@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/byte_formatter.dart';
+import '../../../data/models/image_tier.dart';
 import '../../../data/models/media_item.dart';
 import '../deck_controller.dart';
 import 'media_thumbnail.dart';
@@ -189,8 +190,10 @@ class _ShowdownTile extends StatelessWidget {
               child: MediaThumbnail(
                 mediaId: item.id,
                 thumbnailCache: thumbnailCache,
-                width: 480,
-                height: 600,
+                tier: ImageTier.grid,
+                originalWidth: item.width,
+                originalHeight: item.height,
+                progressive: true,
               ),
             ),
             if (isAiBest)

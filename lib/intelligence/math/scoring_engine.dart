@@ -1,7 +1,10 @@
+import 'dart:math' as math;
+
 import '../models/cull_badge.dart';
 import '../models/tier2_signals.dart';
 import 'exposure.dart';
 import 'laplacian.dart';
+import 'meme_detector.dart';
 
 class ScoringInput {
   const ScoringInput({
@@ -15,10 +18,15 @@ class ScoringInput {
     this.inBurst = false,
     this.isBurstBest = false,
     this.isDuplicate = false,
+    this.inSemanticCluster = false,
+    this.isSemanticClusterBest = false,
     this.faceCount = 0,
     this.eyesOpenProb,
     this.smileProb,
     this.ocrCategory = OcrCategory.none,
+    this.sceneLabels = const <String>[],
+    this.memeScore = 0.0,
+    this.personalDelta = 0,
   });
 
   final double laplacianVar;
@@ -31,10 +39,15 @@ class ScoringInput {
   final bool inBurst;
   final bool isBurstBest;
   final bool isDuplicate;
+  final bool inSemanticCluster;
+  final bool isSemanticClusterBest;
   final int faceCount;
   final double? eyesOpenProb;
   final double? smileProb;
   final OcrCategory ocrCategory;
+  final List<String> sceneLabels;
+  final double memeScore;
+  final int personalDelta;
 }
 
 class ScoringOutput {
@@ -50,6 +63,30 @@ class ScoringOutput {
 abstract final class ScoringEngine {
   static const int heavyImageBytesThreshold = 8 * 1024 * 1024;
   static const int heavyVideoBytesThreshold = 50 * 1024 * 1024;
+
+  static const Set<String> petLabels = <String>{
+    'dog',
+    'cat',
+    'pet',
+    'puppy',
+    'kitten',
+    'animal',
+  };
+
+  static const Set<String> scenicAndLifeMomentLabels = <String>{
+    'sky',
+    'sunset',
+    'mountain',
+    'beach',
+    'nature',
+    'flower',
+    'forest',
+    'waterfall',
+    'smile',
+    'family',
+    'wedding',
+    'birthday',
+  };
 
   static bool isHeavyHitter({
     required int sizeBytes,
@@ -71,8 +108,29 @@ abstract final class ScoringEngine {
     final lower = albumName.toLowerCase();
     return lower.contains('screenshot') ||
         lower.contains('whatsapp') ||
+        lower.contains('telegram') ||
         lower.contains('download') ||
         stdLuma < 35.0;
+  }
+
+  static bool isPetMemory(List<String> sceneLabels) {
+    for (final raw in sceneLabels) {
+      final label = raw.trim().toLowerCase();
+      if (petLabels.contains(label)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static bool isScenicOrLifeMoment(List<String> sceneLabels) {
+    for (final raw in sceneLabels) {
+      final label = raw.trim().toLowerCase();
+      if (scenicAndLifeMomentLabels.contains(label)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   static ScoringOutput evaluate(ScoringInput input) {
@@ -102,6 +160,18 @@ abstract final class ScoringEngine {
       wBurstOrDup = input.isBurstBest ? -25 : 30;
     } else {
       wBurstOrDup = 0;
+    }
+
+    final isWeakerLookalike =
+        input.inSemanticCluster &&
+        !input.isSemanticClusterBest &&
+        !input.isDuplicate &&
+        !(input.inBurst && !input.isBurstBest);
+    final int wSemantic;
+    if (input.inSemanticCluster) {
+      wSemantic = input.isSemanticClusterBest ? -15 : 28;
+    } else {
+      wSemantic = 0;
     }
 
     final int wFolder;
@@ -135,13 +205,40 @@ abstract final class ScoringEngine {
       }
     }
 
+    final isPet = isPetMemory(input.sceneLabels);
+    final isScenic = isScenicOrLifeMoment(input.sceneLabels);
+    final wScene = (isPet ? -25 : 0) + (isScenic ? -15 : 0);
+
+    final isDocument = input.ocrCategory == OcrCategory.document;
+    final effectiveMemeScore = isDocument ? 0.0 : input.memeScore;
+    final isMemeOrForward =
+        !isDocument && effectiveMemeScore >= MemeDetector.threshold;
+    final wMeme = isMemeOrForward ? 32 : 0;
+
     final int wOcr = switch (input.ocrCategory) {
       OcrCategory.document => -35,
       OcrCategory.ephemeral => 30,
       OcrCategory.none => 0,
     };
 
-    final rawScore = 50 + wBlur + wExposure + wBurstOrDup + wFolder + wFace + wOcr;
+    // Bounded personal adaptive delta [-25, +25].
+    // HARD SAFETY RULE: personalDelta NEVER overrides possibleDocument.
+    final clampedPersonalDelta = input.personalDelta.clamp(-25, 25);
+    final effectivePersonalDelta =
+        isDocument ? math.min(0, clampedPersonalDelta) : clampedPersonalDelta;
+
+    final rawScore =
+        50 +
+        wBlur +
+        wExposure +
+        wBurstOrDup +
+        wSemantic +
+        wFolder +
+        wFace +
+        wScene +
+        wMeme +
+        wOcr +
+        effectivePersonalDelta;
     final clampedScore = rawScore.clamp(0, 100);
 
     final badge = _resolveBadge(
@@ -150,9 +247,14 @@ abstract final class ScoringEngine {
       isOverexposed: exposure.isOverexposed,
       isDuplicate: input.isDuplicate,
       isBurstRunnerUp: input.inBurst && !input.isBurstBest,
+      isWeakerLookalike: isWeakerLookalike,
       isEyesClosed: isEyesClosed,
+      isMemeOrForward: isMemeOrForward,
       isBlurry: !isScreenshot && input.laplacianVar <= 75.0,
-      isBurstBest: input.inBurst && input.isBurstBest,
+      isBestPick:
+          (input.inBurst && input.isBurstBest) ||
+          (input.inSemanticCluster && input.isSemanticClusterBest),
+      isPetMemory: isPet,
       isGreatPortrait: isGreatPortrait,
       isOldScreenshot: isOldScreenshot,
       isBlankOrFlat: exposure.isBlankOrFlat(isScreenshot: isScreenshot),
@@ -171,9 +273,12 @@ abstract final class ScoringEngine {
     required bool isOverexposed,
     required bool isDuplicate,
     required bool isBurstRunnerUp,
+    required bool isWeakerLookalike,
     required bool isEyesClosed,
+    required bool isMemeOrForward,
     required bool isBlurry,
-    required bool isBurstBest,
+    required bool isBestPick,
+    required bool isPetMemory,
     required bool isGreatPortrait,
     required bool isOldScreenshot,
     required bool isBlankOrFlat,
@@ -194,17 +299,26 @@ abstract final class ScoringEngine {
     if (isBurstRunnerUp) {
       return CullBadge.burstRunnerUp;
     }
+    if (isWeakerLookalike) {
+      return CullBadge.weakerLookalike;
+    }
     if (isEyesClosed) {
       return CullBadge.eyesClosed;
     }
     if (ocrCategory == OcrCategory.ephemeral) {
       return CullBadge.tempScreenshot;
     }
+    if (isMemeOrForward) {
+      return CullBadge.memeOrForward;
+    }
     if (isBlurry) {
       return CullBadge.blurry;
     }
-    if (isBurstBest) {
+    if (isBestPick) {
       return CullBadge.bestPick;
+    }
+    if (isPetMemory) {
+      return CullBadge.petMemory;
     }
     if (isGreatPortrait) {
       return CullBadge.greatPortrait;

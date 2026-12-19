@@ -6,9 +6,11 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/byte_formatter.dart';
+import '../../data/models/image_tier.dart';
 import '../../data/models/media_item.dart';
 import '../../data/models/review_status.dart';
 import '../../intelligence/workers/gallery_indexer.dart';
+import '../autopilot/autopilot_screen.dart';
 import '../settings/settings_sheet.dart';
 import '../tray/trash_tray_screen.dart';
 import 'deck_controller.dart';
@@ -28,14 +30,28 @@ class DeckScreen extends ConsumerStatefulWidget {
 class _DeckScreenState extends ConsumerState<DeckScreen> {
   String _lastPreloadSignature = '';
 
-  void _preloadNextThumbnails(List<MediaItem> deck) {
-    final ids = deck.take(8).map((item) => item.id).toList();
-    final signature = ids.join('|');
-    if (signature == _lastPreloadSignature || ids.isEmpty) {
+  void _preloadNextThumbnails(DeckState state) {
+    final deck = state.deck;
+    if (deck.isEmpty) {
+      return;
+    }
+    final signature =
+        '${state.activeMode.name}|${deck.take(16).map((item) => item.id).join('|')}';
+    if (signature == _lastPreloadSignature) {
       return;
     }
     _lastPreloadSignature = signature;
-    ref.read(thumbnailCacheProvider).preload(ids);
+    final cache = ref.read(thumbnailCacheProvider);
+    // Preload HD preview for current photo + next 3 upcoming photos.
+    cache.preloadTier(deck.take(4), ImageTier.preview);
+    // Preload compact micro thumbnails for surrounding filmstrip window.
+    cache.preloadTier(deck.take(16), ImageTier.micro);
+    if (state.activeMode == CleanupMode.popGrid) {
+      cache.preloadTier(state.popGridBoard, ImageTier.grid);
+    } else if (state.activeMode == CleanupMode.burstShowdown &&
+        state.activeCluster != null) {
+      cache.preloadTier(state.activeCluster!.items, ImageTier.grid);
+    }
   }
 
   Future<void> _openAlbumPicker() async {
@@ -97,7 +113,7 @@ class _DeckScreenState extends ConsumerState<DeckScreen> {
 
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
-        _preloadNextThumbnails(state.deck);
+        _preloadNextThumbnails(state);
       }
     });
 
@@ -127,15 +143,16 @@ class _DeckScreenState extends ConsumerState<DeckScreen> {
                 },
               ),
               _IndexingBar(progress: state.indexingProgress),
-              _SmartPurgeToolbar(
-                sortMode: state.sortMode,
-                quickSweepCount: state.quickSweepCount,
-                quickSweepBytes: state.quickSweepBytes,
-                showQuickSweep: state.canQuickSweep,
-                feedback: state.lastFeedback,
-                onToggleSort: controller.toggleSortMode,
-                onQuickSweep: _handleQuickSweep,
-              ),
+              if (state.activeMode != CleanupMode.autoPilot)
+                _SmartPurgeToolbar(
+                  sortMode: state.sortMode,
+                  quickSweepCount: state.quickSweepCount,
+                  quickSweepBytes: state.quickSweepBytes,
+                  showQuickSweep: state.canQuickSweep,
+                  feedback: state.lastFeedback,
+                  onToggleSort: controller.toggleSortMode,
+                  onQuickSweep: _handleQuickSweep,
+                ),
               if (state.permissionStatus == GalleryPermissionStatus.limited)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(16, 0, 16, 6),
@@ -188,6 +205,8 @@ class _DeckScreenState extends ConsumerState<DeckScreen> {
     }
 
     switch (state.activeMode) {
+      case CleanupMode.autoPilot:
+        return const AutopilotScreen();
       case CleanupMode.lightTable:
         return LightTableView(
           items: state.deck,
@@ -387,17 +406,19 @@ class _ModeSwitcherBar extends StatelessWidget {
                     color: isSelected ? AppColors.border : Colors.transparent,
                   ),
                 ),
-                child: Text(
-                  mode.label,
-                  textAlign: TextAlign.center,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 11.5,
-                    fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
-                    color: isSelected
-                        ? AppColors.textPrimary
-                        : AppColors.textSecondary,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    mode.label,
+                    textAlign: TextAlign.center,
+                    maxLines: 1,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: isSelected ? FontWeight.w700 : FontWeight.w500,
+                      color: isSelected
+                          ? AppColors.textPrimary
+                          : AppColors.textSecondary,
+                    ),
                   ),
                 ),
               ),
@@ -836,7 +857,10 @@ class _QuickSweepSheet extends StatelessWidget {
                   separatorBuilder: (_, _) => const SizedBox(width: 8),
                   itemBuilder: (context, index) {
                     final item = preview[index];
-                    final bytes = thumbnailCache.getCached(item.id);
+                    final bytes = thumbnailCache.getCached(
+                      item.id,
+                      tier: ImageTier.micro,
+                    );
                     return ClipRRect(
                       borderRadius: BorderRadius.circular(12),
                       child: SizedBox(

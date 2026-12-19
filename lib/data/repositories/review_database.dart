@@ -2,6 +2,7 @@ import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
 import '../../intelligence/models/analysis_result.dart';
+import '../../intelligence/models/preference_weight.dart';
 import '../models/media_item.dart';
 import '../models/review_status.dart';
 import '../models/session_summary.dart';
@@ -57,6 +58,12 @@ abstract class ReviewStore {
   Future<ProgressionStats> recordCleanupStreak({DateTime? completedAt});
 
   Future<void> updateBestCombo(int combo);
+
+  Future<Map<String, PreferenceWeight>> getAllPreferenceWeights();
+
+  Future<void> upsertPreferenceWeights(List<PreferenceWeight> weights);
+
+  Future<void> clearPreferenceWeights();
 }
 
 class ReviewDatabase implements ReviewStore {
@@ -67,18 +74,23 @@ class ReviewDatabase implements ReviewStore {
   });
 
   static const String _dbName = 'cull_reviews.db';
-  static const int dbVersion = 3;
+  static const int dbVersion = 4;
 
   static const String tableReviewedMedia = 'reviewed_media';
   static const String tableCleanupHistory = 'cleanup_history';
   static const String tableMediaAnalysis = 'media_analysis';
   static const String tableAppPreferences = 'app_preferences';
   static const String tableUserProgression = 'user_progression';
+  static const String tableUserPreferenceWeights = 'user_preference_weights';
 
   static const String indexAnalysisScore = 'idx_analysis_score';
   static const String indexAnalysisBurst = 'idx_analysis_burst';
+  static const String indexAnalysisSemanticCluster =
+      'idx_analysis_semantic_cluster';
+  static const String indexAnalysisZone = 'idx_analysis_zone';
 
   static const String prefSmartMlBoost = 'smart_ml_boost';
+  static const String prefNeuralEmbeddings = 'neural_embeddings_enabled';
 
   final String? _databasePath;
   final DatabaseFactory? _databaseFactory;
@@ -100,6 +112,7 @@ class ReviewDatabase implements ReviewStore {
           await _createV1Tables(db);
           await _createV2Tables(db);
           await _createV3Tables(db);
+          await _migrateToV4(db);
         },
         onUpgrade: (db, oldVersion, newVersion) async {
           if (oldVersion < 2) {
@@ -107,6 +120,9 @@ class ReviewDatabase implements ReviewStore {
           }
           if (oldVersion < 3) {
             await _createV3Tables(db);
+          }
+          if (oldVersion < 4) {
+            await _migrateToV4(db);
           }
         },
       ),
@@ -192,6 +208,51 @@ class ReviewDatabase implements ReviewStore {
       },
       conflictAlgorithm: ConflictAlgorithm.ignore,
     );
+  }
+
+  static Future<void> _migrateToV4(Database db) async {
+    final columnsRows = await db.rawQuery(
+      'PRAGMA table_info($tableMediaAnalysis)',
+    );
+    final existingColumns = columnsRows
+        .map((row) => row['name'] as String)
+        .toSet();
+
+    Future<void> addColumnIfMissing(String name, String definition) async {
+      if (!existingColumns.contains(name)) {
+        await db.execute(
+          'ALTER TABLE $tableMediaAnalysis ADD COLUMN $name $definition',
+        );
+      }
+    }
+
+    await addColumnIfMissing('embedding_vec', 'BLOB');
+    await addColumnIfMissing('semantic_cluster_id', 'TEXT');
+    await addColumnIfMissing('is_cluster_best', 'INTEGER NOT NULL DEFAULT 0');
+    await addColumnIfMissing('cluster_best_media_id', 'TEXT');
+    await addColumnIfMissing('scene_labels', 'TEXT');
+    await addColumnIfMissing('meme_score', 'REAL NOT NULL DEFAULT 0.0');
+    await addColumnIfMissing('personal_delta', 'INTEGER NOT NULL DEFAULT 0');
+    await addColumnIfMissing('ai_zone', 'TEXT');
+
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS $indexAnalysisSemanticCluster
+      ON $tableMediaAnalysis(semantic_cluster_id)
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS $indexAnalysisZone
+      ON $tableMediaAnalysis(ai_zone)
+    ''');
+
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS $tableUserPreferenceWeights (
+        feature_key    TEXT PRIMARY KEY,
+        weight         REAL NOT NULL DEFAULT 0.0,
+        rescues        INTEGER NOT NULL DEFAULT 0,
+        manual_trashes INTEGER NOT NULL DEFAULT 0,
+        updated_at     INTEGER NOT NULL
+      )
+    ''');
   }
 
   @override
@@ -502,6 +563,41 @@ class ReviewDatabase implements ReviewStore {
       },
       conflictAlgorithm: ConflictAlgorithm.replace,
     );
+  }
+
+  @override
+  Future<Map<String, PreferenceWeight>> getAllPreferenceWeights() async {
+    final db = await database;
+    final rows = await db.query(tableUserPreferenceWeights);
+    final map = <String, PreferenceWeight>{};
+    for (final row in rows) {
+      final entry = PreferenceWeight.fromMap(row);
+      map[entry.featureKey] = entry;
+    }
+    return map;
+  }
+
+  @override
+  Future<void> upsertPreferenceWeights(List<PreferenceWeight> weights) async {
+    if (weights.isEmpty) {
+      return;
+    }
+    final db = await database;
+    final batch = db.batch();
+    for (final entry in weights) {
+      batch.insert(
+        tableUserPreferenceWeights,
+        entry.toMap(),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+    await batch.commit(noResult: true);
+  }
+
+  @override
+  Future<void> clearPreferenceWeights() async {
+    final db = await database;
+    await db.delete(tableUserPreferenceWeights);
   }
 
   static String _formatDateKey(DateTime date) {

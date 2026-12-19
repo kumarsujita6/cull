@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/byte_formatter.dart';
 import '../../core/utils/rank_calculator.dart';
+import '../../intelligence/math/adaptive_learner.dart';
 import '../deck/deck_controller.dart';
 
 class SettingsSheet extends ConsumerWidget {
@@ -142,6 +143,69 @@ class SettingsSheet extends ConsumerWidget {
     );
   }
 
+  Future<void> _confirmResetPreferences(
+    BuildContext context,
+    WidgetRef ref,
+  ) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: const Text(
+            'Reset Learned Preferences?',
+            style: TextStyle(
+              fontSize: 18,
+              fontWeight: FontWeight.w700,
+              color: AppColors.textPrimary,
+            ),
+          ),
+          content: const Text(
+            'Clears all on-device personal preference weights learned from your '
+            'rescues and manual trashes. Your kept photos and stats stay safe.',
+            style: TextStyle(
+              fontSize: 14,
+              height: 1.4,
+              color: AppColors.textSecondary,
+            ),
+          ),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: const Text(
+                'Cancel',
+                style: TextStyle(color: AppColors.textSecondary),
+              ),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop(true),
+              child: const Text(
+                'Reset',
+                style: TextStyle(
+                  color: AppColors.trash,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ],
+        );
+      },
+    );
+
+    if (confirmed != true || !context.mounted) {
+      return;
+    }
+
+    await ref.read(deckControllerProvider.notifier).resetLearnedPreferences();
+    if (!context.mounted) {
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Personal AI preferences reset to defaults.'),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final stats = ref.watch(
@@ -153,10 +217,22 @@ class SettingsSheet extends ConsumerWidget {
     final smartMlBoost = ref.watch(
       deckControllerProvider.select((state) => state.smartMlBoostEnabled),
     );
+    final neuralEnabled = ref.watch(
+      deckControllerProvider.select((state) => state.neuralEmbeddingsEnabled),
+    );
+    final engineStatus = ref.watch(
+      deckControllerProvider.select((state) => state.embeddingEngineStatus),
+    );
+    final preferenceWeights = ref.watch(
+      deckControllerProvider.select((state) => state.preferenceWeights),
+    );
     final indexedCount = ref.watch(
       deckControllerProvider.select((state) => state.indexedPhotoCount),
     );
     final rankProgress = RankCalculator.evaluate(stats.totalFreedBytes);
+    final insights = AdaptiveLearner.summarizeLearnedPreferences(
+      preferenceWeights.values,
+    );
 
     return Container(
       decoration: const BoxDecoration(
@@ -374,6 +450,50 @@ class SettingsSheet extends ConsumerWidget {
                       padding: EdgeInsets.symmetric(vertical: 10),
                       child: Divider(color: AppColors.borderSubtle),
                     ),
+                    Row(
+                      children: <Widget>[
+                        const Icon(
+                          Icons.hub_outlined,
+                          color: AppColors.keep,
+                          size: 20,
+                        ),
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              const Text(
+                                'Neural Lookalike Embeddings (MobileNetV3)',
+                                style: TextStyle(
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: AppColors.textPrimary,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                'AI Engine: ${engineStatus.label}',
+                                style: const TextStyle(
+                                  fontSize: 11.5,
+                                  color: AppColors.textSecondary,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        Switch.adaptive(
+                          value: neuralEnabled,
+                          activeTrackColor: AppColors.keep,
+                          onChanged: (value) => ref
+                              .read(deckControllerProvider.notifier)
+                              .setNeuralEmbeddingsEnabled(value),
+                        ),
+                      ],
+                    ),
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 10),
+                      child: Divider(color: AppColors.borderSubtle),
+                    ),
                     InkWell(
                       onTap: () => _confirmReindex(context, ref),
                       borderRadius: BorderRadius.circular(12),
@@ -407,6 +527,11 @@ class SettingsSheet extends ConsumerWidget {
                     ),
                   ],
                 ),
+              ),
+              const SizedBox(height: 12),
+              _PersonalInsightsCard(
+                insights: insights,
+                onReset: () => _confirmResetPreferences(context, ref),
               ),
               const SizedBox(height: 12),
               Material(
@@ -466,6 +591,156 @@ class SettingsSheet extends ConsumerWidget {
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+class _PersonalInsightsCard extends StatelessWidget {
+  const _PersonalInsightsCard({
+    required this.insights,
+    required this.onReset,
+  });
+
+  final LearnedPreferencesSummary insights;
+  final VoidCallback onReset;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        color: AppColors.surfaceElevated,
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: AppColors.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              const Icon(
+                Icons.psychology_alt_outlined,
+                color: AppColors.keep,
+                size: 20,
+              ),
+              const SizedBox(width: 10),
+              const Expanded(
+                child: Text(
+                  'Personal AI Insights',
+                  style: TextStyle(
+                    fontSize: 14.5,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.textPrimary,
+                  ),
+                ),
+              ),
+              TextButton(
+                key: const ValueKey<String>('reset-learned-prefs-button'),
+                onPressed: insights.totalSignals > 0 ? onReset : null,
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  foregroundColor: AppColors.trash,
+                  disabledForegroundColor: AppColors.textMuted,
+                ),
+                child: const Text(
+                  'Reset',
+                  style: TextStyle(fontSize: 12, fontWeight: FontWeight.w700),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          if (insights.isEmpty)
+            const Text(
+              'Rescue or trash photos to teach Cull your personal taste — '
+              '100% on-device.',
+              style: TextStyle(
+                fontSize: 12,
+                height: 1.35,
+                color: AppColors.textSecondary,
+              ),
+            )
+          else ...<Widget>[
+            if (insights.protectedTraits.isNotEmpty) ...<Widget>[
+              const Text(
+                'Protecting more often:',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.keep,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: insights.protectedTraits
+                    .map(
+                      (trait) => _InsightChip(
+                        label: '${trait.label} (${trait.weight.round()})',
+                        color: AppColors.keep,
+                      ),
+                    )
+                    .toList(),
+              ),
+            ],
+            if (insights.cleanedTraits.isNotEmpty) ...<Widget>[
+              const SizedBox(height: 8),
+              const Text(
+                'Cleaning more aggressively:',
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.trash,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: insights.cleanedTraits
+                    .map(
+                      (trait) => _InsightChip(
+                        label: '${trait.label} (+${trait.weight.round()})',
+                        color: AppColors.trash,
+                      ),
+                    )
+                    .toList(),
+              ),
+            ],
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _InsightChip extends StatelessWidget {
+  const _InsightChip({
+    required this.label,
+    required this.color,
+  });
+
+  final String label;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: color.withValues(alpha: 0.35)),
+      ),
+      child: Text(
+        label,
+        style: TextStyle(
+          fontSize: 11,
+          fontWeight: FontWeight.w600,
+          color: color,
         ),
       ),
     );

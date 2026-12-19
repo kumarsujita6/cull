@@ -17,6 +17,7 @@ class RoundCompleteSheet extends StatelessWidget {
     return showModalBottomSheet<void>(
       context: context,
       isDismissible: true,
+      isScrollControlled: true,
       backgroundColor: AppColors.surface,
       builder: (_) => RoundCompleteSheet(summary: summary),
     );
@@ -43,7 +44,7 @@ class RoundCompleteSheet extends StatelessWidget {
       ),
       child: SafeArea(
         top: false,
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.fromLTRB(24, 14, 24, 24),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -183,15 +184,20 @@ class RoundCompleteSheet extends StatelessWidget {
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                       children: <Widget>[
-                        _BadgeStat(
-                          icon: Icons.local_fire_department_rounded,
-                          color: AppColors.trash,
-                          label: '$streak day${streak == 1 ? '' : 's'} streak',
+                        Flexible(
+                          child: _BadgeStat(
+                            icon: Icons.local_fire_department_rounded,
+                            color: AppColors.trash,
+                            label: '$streak day${streak == 1 ? '' : 's'} streak',
+                          ),
                         ),
-                        _BadgeStat(
-                          icon: Icons.bolt_rounded,
-                          color: AppColors.skip,
-                          label: 'Peak ${bestCombo}x combo',
+                        const SizedBox(width: 8),
+                        Flexible(
+                          child: _BadgeStat(
+                            icon: Icons.bolt_rounded,
+                            color: AppColors.skip,
+                            label: 'Peak ${bestCombo}x combo',
+                          ),
                         ),
                       ],
                     ),
@@ -307,12 +313,16 @@ class _BadgeStat extends StatelessWidget {
       children: <Widget>[
         Icon(icon, size: 15, color: color),
         const SizedBox(width: 4),
-        Text(
-          label,
-          style: const TextStyle(
-            fontSize: 12,
-            fontWeight: FontWeight.w600,
-            color: AppColors.textPrimary,
+        Flexible(
+          child: Text(
+            label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(
+              fontSize: 12,
+              fontWeight: FontWeight.w600,
+              color: AppColors.textPrimary,
+            ),
           ),
         ),
       ],

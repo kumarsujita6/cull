@@ -4,6 +4,8 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:photo_manager/photo_manager.dart';
 
+import '../../core/cache/tiered_image_cache.dart';
+import '../models/image_tier.dart';
 import '../models/media_item.dart';
 import '../models/review_status.dart';
 
@@ -37,6 +39,16 @@ abstract class GalleryRepository {
     String mediaId, {
     int width = 900,
     int height = 1200,
+    int quality = 85,
+  });
+
+  /// Loads image bytes sized specifically for [tier] using orientation-aware
+  /// dimensions and caches them under `(mediaId, tier)`.
+  Future<Uint8List?> getTieredImageBytes(
+    String mediaId, {
+    required ImageTier tier,
+    int originalWidth = 0,
+    int originalHeight = 0,
   });
 
   Future<File?> getMediaFile(String mediaId);
@@ -47,8 +59,12 @@ abstract class GalleryRepository {
 }
 
 class PhotoManagerGalleryRepository implements GalleryRepository {
+  PhotoManagerGalleryRepository({TieredImageCache? imageCache})
+    : _imageCache = imageCache ?? TieredImageCache();
+
   static const int _maxCachedAssets = 300;
 
+  final TieredImageCache _imageCache;
   final Map<String, AssetPathEntity> _albumCache = <String, AssetPathEntity>{};
   final LinkedHashMap<String, AssetEntity> _assetCache =
       LinkedHashMap<String, AssetEntity>();
@@ -258,6 +274,7 @@ class PhotoManagerGalleryRepository implements GalleryRepository {
     String mediaId, {
     int width = 900,
     int height = 1200,
+    int quality = 85,
   }) async {
     final entity = await _resolveEntity(mediaId);
     if (entity == null) {
@@ -265,8 +282,42 @@ class PhotoManagerGalleryRepository implements GalleryRepository {
     }
     return entity.thumbnailDataWithSize(
       ThumbnailSize(width, height),
-      quality: 85,
+      quality: quality,
     );
+  }
+
+  @override
+  Future<Uint8List?> getTieredImageBytes(
+    String mediaId, {
+    required ImageTier tier,
+    int originalWidth = 0,
+    int originalHeight = 0,
+  }) async {
+    final cached = _imageCache.get(mediaId, tier);
+    if (cached != null) {
+      return cached;
+    }
+    final entity = await _resolveEntity(mediaId);
+    if (entity == null) {
+      return null;
+    }
+    final resolvedWidth =
+        originalWidth > 0 ? originalWidth : entity.orientatedWidth;
+    final resolvedHeight =
+        originalHeight > 0 ? originalHeight : entity.orientatedHeight;
+    final target = computeTierTargetSize(
+      tier,
+      width: resolvedWidth,
+      height: resolvedHeight,
+    );
+    final bytes = await entity.thumbnailDataWithSize(
+      ThumbnailSize(target.width, target.height),
+      quality: target.quality,
+    );
+    if (bytes != null && bytes.isNotEmpty) {
+      _imageCache.put(mediaId, tier, bytes);
+    }
+    return bytes;
   }
 
   @override
@@ -303,6 +354,7 @@ class PhotoManagerGalleryRepository implements GalleryRepository {
       for (final id in trashedIds) {
         _assetCache.remove(id);
       }
+      _imageCache.removeIds(trashedIds);
       return trashedIds;
     } on PlatformException catch (error) {
       final codeAndMessage = '${error.code} ${error.message ?? ''}'

@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/byte_formatter.dart';
+import '../../../data/models/image_tier.dart';
 import '../../../data/models/media_item.dart';
 import '../../../intelligence/models/analysis_result.dart';
 import '../../../intelligence/models/cull_badge.dart';
@@ -380,6 +381,10 @@ class _DarkroomViewport extends StatelessWidget {
             MediaThumbnail(
               mediaId: item.id,
               thumbnailCache: thumbnailCache,
+              tier: ImageTier.preview,
+              originalWidth: item.width,
+              originalHeight: item.height,
+              progressive: true,
               fit: BoxFit.contain,
             ),
             if (downProgress > 0.04)
@@ -643,8 +648,8 @@ class _FilmstripScrubberDock extends StatelessWidget {
                       child: MediaThumbnail(
                         mediaId: item.id,
                         thumbnailCache: thumbnailCache,
-                        width: 120,
-                        height: 120,
+                        tier: ImageTier.micro,
+                        fit: BoxFit.cover,
                       ),
                     ),
                   ),

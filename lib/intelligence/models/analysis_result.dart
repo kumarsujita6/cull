@@ -1,3 +1,6 @@
+import 'dart:typed_data';
+
+import '../math/vector_math.dart';
 import 'cull_badge.dart';
 import 'tier2_signals.dart';
 
@@ -24,6 +27,14 @@ class AnalysisResult {
     this.eyesOpenProb,
     this.smileProb,
     this.ocrCategory = OcrCategory.none,
+    this.embeddingVec,
+    this.semanticClusterId,
+    this.isClusterBest = false,
+    this.clusterBestMediaId,
+    this.sceneLabels = const <String>[],
+    this.memeScore = 0.0,
+    this.personalDelta = 0,
+    this.aiZone,
   });
 
   final String mediaId;
@@ -35,6 +46,7 @@ class AnalysisResult {
   final String? burstGroupId;
   final bool isBurstBest;
   final bool isDuplicate;
+
   /// In-memory duplicate cluster metadata for transparent "Copy X/Y" badges.
   final String? duplicateGroupId;
   final int duplicateCopyIndex;
@@ -48,6 +60,19 @@ class AnalysisResult {
   final CullBadge primaryBadge;
   final int tierCompleted;
   final int analyzedAt;
+
+  // Phase 4 neural & adaptive fields (SQLite v4).
+  final Int8List? embeddingVec;
+  final String? semanticClusterId;
+  final bool isClusterBest;
+  final String? clusterBestMediaId;
+  final List<String> sceneLabels;
+  final double memeScore;
+  final int personalDelta;
+  final AiZone? aiZone;
+
+  bool get isWeakerLookalike =>
+      semanticClusterId != null && semanticClusterId!.isNotEmpty && !isClusterBest;
 
   CullScoreTier get scoreTier => CullScoreTier.fromScore(cullScore);
 
@@ -92,6 +117,18 @@ class AnalysisResult {
     CullBadge? primaryBadge,
     int? tierCompleted,
     int? analyzedAt,
+    Int8List? embeddingVec,
+    bool clearEmbeddingVec = false,
+    String? semanticClusterId,
+    bool clearSemanticClusterId = false,
+    bool? isClusterBest,
+    String? clusterBestMediaId,
+    bool clearClusterBestMediaId = false,
+    List<String>? sceneLabels,
+    double? memeScore,
+    int? personalDelta,
+    AiZone? aiZone,
+    bool clearAiZone = false,
   }) {
     return AnalysisResult(
       mediaId: mediaId,
@@ -119,10 +156,24 @@ class AnalysisResult {
       primaryBadge: primaryBadge ?? this.primaryBadge,
       tierCompleted: tierCompleted ?? this.tierCompleted,
       analyzedAt: analyzedAt ?? this.analyzedAt,
+      embeddingVec:
+          clearEmbeddingVec ? null : (embeddingVec ?? this.embeddingVec),
+      semanticClusterId: clearSemanticClusterId
+          ? null
+          : (semanticClusterId ?? this.semanticClusterId),
+      isClusterBest: isClusterBest ?? this.isClusterBest,
+      clusterBestMediaId: clearClusterBestMediaId
+          ? null
+          : (clusterBestMediaId ?? this.clusterBestMediaId),
+      sceneLabels: sceneLabels ?? this.sceneLabels,
+      memeScore: memeScore ?? this.memeScore,
+      personalDelta: personalDelta ?? this.personalDelta,
+      aiZone: clearAiZone ? null : (aiZone ?? this.aiZone),
     );
   }
 
   Map<String, Object?> toMap() {
+    final labelsText = sceneLabels.isEmpty ? null : sceneLabels.join(',');
     return <String, Object?>{
       'media_id': mediaId,
       'modified_at': modifiedAt,
@@ -142,10 +193,36 @@ class AnalysisResult {
       'primary_badge': primaryBadge.dbValue,
       'tier_completed': tierCompleted,
       'analyzed_at': analyzedAt,
+      'embedding_vec':
+          embeddingVec != null ? VectorMath.int8ToBytes(embeddingVec!) : null,
+      'semantic_cluster_id': semanticClusterId,
+      'is_cluster_best': isClusterBest ? 1 : 0,
+      'cluster_best_media_id': clusterBestMediaId,
+      'scene_labels': labelsText,
+      'meme_score': memeScore,
+      'personal_delta': personalDelta,
+      'ai_zone': aiZone?.dbValue,
     };
   }
 
   factory AnalysisResult.fromMap(Map<String, Object?> map) {
+    final rawVec = map['embedding_vec'];
+    Uint8List? vecBytes;
+    if (rawVec is Uint8List) {
+      vecBytes = rawVec;
+    } else if (rawVec is List<int>) {
+      vecBytes = Uint8List.fromList(rawVec);
+    }
+
+    final rawLabels = map['scene_labels'] as String?;
+    final parsedLabels = (rawLabels == null || rawLabels.trim().isEmpty)
+        ? const <String>[]
+        : rawLabels
+            .split(',')
+            .map((e) => e.trim().toLowerCase())
+            .where((e) => e.isNotEmpty)
+            .toList(growable: false);
+
     return AnalysisResult(
       mediaId: map['media_id']! as String,
       modifiedAt: (map['modified_at']! as num).toInt(),
@@ -169,7 +246,45 @@ class AnalysisResult {
       ),
       tierCompleted: (map['tier_completed'] as num?)?.toInt() ?? 1,
       analyzedAt: (map['analyzed_at']! as num).toInt(),
+      embeddingVec: VectorMath.bytesToInt8(vecBytes),
+      semanticClusterId: map['semantic_cluster_id'] as String?,
+      isClusterBest: ((map['is_cluster_best'] as num?)?.toInt() ?? 0) == 1,
+      clusterBestMediaId: map['cluster_best_media_id'] as String?,
+      sceneLabels: parsedLabels,
+      memeScore: (map['meme_score'] as num?)?.toDouble() ?? 0.0,
+      personalDelta: (map['personal_delta'] as num?)?.toInt() ?? 0,
+      aiZone: AiZone.fromDbValue(map['ai_zone'] as String?),
     );
+  }
+
+  static bool _int8Equals(Int8List? a, Int8List? b) {
+    if (identical(a, b)) {
+      return true;
+    }
+    if (a == null || b == null || a.length != b.length) {
+      return false;
+    }
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  static bool _listEquals(List<String> a, List<String> b) {
+    if (identical(a, b)) {
+      return true;
+    }
+    if (a.length != b.length) {
+      return false;
+    }
+    for (var i = 0; i < a.length; i++) {
+      if (a[i] != b[i]) {
+        return false;
+      }
+    }
+    return true;
   }
 
   @override
@@ -198,7 +313,15 @@ class AnalysisResult {
         other.cullScore == cullScore &&
         other.primaryBadge == primaryBadge &&
         other.tierCompleted == tierCompleted &&
-        other.analyzedAt == analyzedAt;
+        other.analyzedAt == analyzedAt &&
+        _int8Equals(other.embeddingVec, embeddingVec) &&
+        other.semanticClusterId == semanticClusterId &&
+        other.isClusterBest == isClusterBest &&
+        other.clusterBestMediaId == clusterBestMediaId &&
+        _listEquals(other.sceneLabels, sceneLabels) &&
+        other.memeScore == memeScore &&
+        other.personalDelta == personalDelta &&
+        other.aiZone == aiZone;
   }
 
   @override
@@ -224,5 +347,13 @@ class AnalysisResult {
     primaryBadge,
     tierCompleted,
     analyzedAt,
+    embeddingVec == null ? null : Object.hashAll(embeddingVec!),
+    semanticClusterId,
+    isClusterBest,
+    clusterBestMediaId,
+    Object.hashAll(sceneLabels),
+    memeScore,
+    personalDelta,
+    aiZone,
   ]);
 }

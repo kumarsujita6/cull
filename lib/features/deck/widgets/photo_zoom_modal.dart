@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/byte_formatter.dart';
+import '../../../data/models/image_tier.dart';
 import '../../../data/models/media_item.dart';
 import '../deck_controller.dart';
 
@@ -52,10 +53,15 @@ class _PhotoZoomModalState extends ConsumerState<PhotoZoomModal> {
     final gallery = ref.read(galleryRepositoryProvider);
     final cache = ref.read(thumbnailCacheProvider);
 
-    final cached = cache.getCached(widget.item.id);
-    if (cached != null && mounted) {
+    final cachedPreview = cache.getCached(
+      widget.item.id,
+      tier: ImageTier.preview,
+    );
+    final placeholder =
+        cachedPreview ?? cache.getBestPlaceholder(widget.item.id);
+    if (placeholder != null && mounted) {
       setState(() {
-        _fallbackBytes = cached;
+        _fallbackBytes = placeholder;
       });
     }
 
@@ -70,14 +76,15 @@ class _PhotoZoomModalState extends ConsumerState<PhotoZoomModal> {
           return;
         }
       } catch (_) {
-        // Fall through to thumbnail fallback.
+        // Fall through to HD orientation-aware preview fallback.
       }
     }
 
     final hiResBytes = await cache.load(
       widget.item.id,
-      width: 1600,
-      height: 2000,
+      tier: ImageTier.preview,
+      originalWidth: widget.item.width,
+      originalHeight: widget.item.height,
     );
     if (!mounted) {
       return;
@@ -216,6 +223,7 @@ class _PhotoZoomModalState extends ConsumerState<PhotoZoomModal> {
         _fullFile!,
         fit: BoxFit.contain,
         gaplessPlayback: true,
+        filterQuality: FilterQuality.medium,
         errorBuilder: (_, _, _) => _buildFallback(),
       );
     }
@@ -229,6 +237,7 @@ class _PhotoZoomModalState extends ConsumerState<PhotoZoomModal> {
         bytes,
         fit: BoxFit.contain,
         gaplessPlayback: true,
+        filterQuality: FilterQuality.medium,
       );
     }
     if (_isLoading) {

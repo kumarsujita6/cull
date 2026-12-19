@@ -6,6 +6,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../core/theme/app_theme.dart';
 import '../../core/utils/byte_formatter.dart';
+import '../../data/models/image_tier.dart';
 import '../../data/models/media_item.dart';
 import '../deck/deck_controller.dart';
 import 'round_complete_sheet.dart';
@@ -277,14 +278,14 @@ class _TrayThumbnailTileState extends State<_TrayThumbnailTile> {
 
   void _load() {
     final id = widget.item.id;
-    final cached = widget.thumbnailCache.getCached(id);
+    final cached = widget.thumbnailCache.getCached(id, tier: ImageTier.micro);
     if (cached != null) {
       _bytes = cached;
       return;
     }
     _bytes = null;
     unawaited(
-      widget.thumbnailCache.load(id, width: 360, height: 420).then((loaded) {
+      widget.thumbnailCache.load(id, tier: ImageTier.micro).then((loaded) {
         if (!mounted || widget.item.id != id) {
           return;
         }
@@ -312,6 +313,7 @@ class _TrayThumbnailTileState extends State<_TrayThumbnailTile> {
                 bytes,
                 fit: BoxFit.cover,
                 gaplessPlayback: true,
+                filterQuality: FilterQuality.medium,
               )
             else
               const ColoredBox(

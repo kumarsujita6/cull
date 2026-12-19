@@ -1,24 +1,37 @@
 import 'dart:async';
-import 'dart:collection';
 import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../../core/cache/tiered_image_cache.dart';
 import '../../core/utils/byte_formatter.dart';
+import '../../data/models/image_tier.dart';
 import '../../data/models/media_item.dart';
 import '../../data/models/review_status.dart';
 import '../../data/models/session_summary.dart';
 import '../../data/repositories/gallery_repository.dart';
 import '../../data/repositories/review_database.dart';
+import '../../intelligence/math/adaptive_learner.dart';
 import '../../intelligence/math/burst_clusterer.dart';
+import '../../intelligence/math/semantic_clusterer.dart';
 import '../../intelligence/models/analysis_result.dart';
+import '../../intelligence/models/preference_weight.dart';
 import '../../intelligence/models/tier2_signals.dart';
+import '../../intelligence/workers/embedding_provider.dart';
 import '../../intelligence/workers/gallery_indexer.dart';
 import '../../intelligence/workers/ml_signal_provider.dart';
 
+final tieredImageCacheProvider = Provider<TieredImageCache>((ref) {
+  final cache = TieredImageCache();
+  ref.onDispose(cache.clear);
+  return cache;
+});
+
 final galleryRepositoryProvider = Provider<GalleryRepository>(
-  (ref) => PhotoManagerGalleryRepository(),
+  (ref) => PhotoManagerGalleryRepository(
+    imageCache: ref.watch(tieredImageCacheProvider),
+  ),
 );
 
 final reviewStoreProvider = Provider<ReviewStore>(
@@ -33,17 +46,29 @@ final mlSignalProvider = Provider<MlSignalProvider>((ref) {
   return provider;
 });
 
+final embeddingProvider = Provider<EmbeddingProvider>((ref) {
+  final provider = TfliteEmbeddingProvider();
+  ref.onDispose(() {
+    unawaited(provider.dispose());
+  });
+  return provider;
+});
+
 final galleryIndexerProvider = Provider<GalleryIndexer>((ref) {
   final indexer = GalleryIndexer(
     gallery: ref.watch(galleryRepositoryProvider),
     store: ref.watch(reviewStoreProvider),
+    embeddingProvider: ref.watch(embeddingProvider),
   );
   ref.onDispose(indexer.cancel);
   return indexer;
 });
 
 final thumbnailCacheProvider = Provider<ThumbnailCache>((ref) {
-  final cache = ThumbnailCache(ref.watch(galleryRepositoryProvider));
+  final cache = ThumbnailCache(
+    ref.watch(galleryRepositoryProvider),
+    tieredCache: ref.watch(tieredImageCacheProvider),
+  );
   ref.onDispose(cache.clear);
   return cache;
 });
@@ -53,6 +78,7 @@ final deckControllerProvider = NotifierProvider<DeckController, DeckState>(
 );
 
 enum CleanupMode {
+  autoPilot('Auto-Pilot'),
   lightTable('Light Table'),
   popGrid('Pop Grid'),
   burstShowdown('Showdown'),
@@ -107,86 +133,101 @@ class ShowdownCommitResult {
   final List<MediaItem> stagedItems;
 }
 
-/// In-memory bounded LRU thumbnail cache with request deduplication.
+/// Isolated 3-tier LRU thumbnail & HD preview cache with per-tier request deduplication.
 class ThumbnailCache {
-  ThumbnailCache(this._repository, {this.maxEntries = 60});
+  ThumbnailCache(
+    this._repository, {
+    TieredImageCache? tieredCache,
+  }) : _tieredCache = tieredCache ?? TieredImageCache();
 
   final GalleryRepository _repository;
-  final int maxEntries;
+  final TieredImageCache _tieredCache;
+  final Map<TieredImageKey, Future<Uint8List?>> _inFlight =
+      <TieredImageKey, Future<Uint8List?>>{};
 
-  final LinkedHashMap<String, Uint8List> _entries =
-      LinkedHashMap<String, Uint8List>();
-  final Map<String, Future<Uint8List?>> _inFlight =
-      <String, Future<Uint8List?>>{};
+  /// Strictly looks up `(mediaId, tier)`. A `micro` hit NEVER satisfies `grid`/`preview`.
+  Uint8List? getCached(String mediaId, {ImageTier tier = ImageTier.preview}) {
+    return _tieredCache.get(mediaId, tier);
+  }
 
-  Uint8List? getCached(String mediaId) {
-    final bytes = _entries.remove(mediaId);
-    if (bytes != null) {
-      _entries[mediaId] = bytes;
-    }
-    return bytes;
+  /// Returns the sharpest already-cached image purely for instant progressive placeholder painting.
+  Uint8List? getBestPlaceholder(String mediaId) {
+    return _tieredCache.get(mediaId, ImageTier.preview) ??
+        _tieredCache.get(mediaId, ImageTier.grid) ??
+        _tieredCache.get(mediaId, ImageTier.micro);
   }
 
   Future<Uint8List?> load(
     String mediaId, {
-    int width = 900,
-    int height = 1200,
+    ImageTier tier = ImageTier.preview,
+    int originalWidth = 0,
+    int originalHeight = 0,
   }) {
-    final cached = getCached(mediaId);
+    final cached = _tieredCache.get(mediaId, tier);
     if (cached != null) {
       return SynchronousFuture<Uint8List?>(cached);
     }
 
-    final existing = _inFlight[mediaId];
+    final key = TieredImageKey(mediaId, tier);
+    final existing = _inFlight[key];
     if (existing != null) {
       return existing;
     }
 
-    final future = _fetchAndCache(mediaId, width: width, height: height);
-    _inFlight[mediaId] = future;
+    final future = _fetchAndCache(
+      key,
+      originalWidth: originalWidth,
+      originalHeight: originalHeight,
+    );
+    _inFlight[key] = future;
     return future;
   }
 
   Future<Uint8List?> _fetchAndCache(
-    String mediaId, {
-    required int width,
-    required int height,
+    TieredImageKey key, {
+    required int originalWidth,
+    required int originalHeight,
   }) async {
     try {
-      final bytes = await _repository.getThumbnailBytes(
-        mediaId,
-        width: width,
-        height: height,
+      final bytes = await _repository.getTieredImageBytes(
+        key.mediaId,
+        tier: key.tier,
+        originalWidth: originalWidth,
+        originalHeight: originalHeight,
       );
       if (bytes != null && bytes.isNotEmpty) {
-        _entries.remove(mediaId);
-        _entries[mediaId] = bytes;
-        while (_entries.length > maxEntries) {
-          _entries.remove(_entries.keys.first);
-        }
+        _tieredCache.put(key.mediaId, key.tier, bytes);
       }
       return bytes;
     } catch (_) {
       return null;
     } finally {
-      final _ = _inFlight.remove(mediaId);
+      final _ = _inFlight.remove(key);
     }
   }
 
-  void preload(Iterable<String> mediaIds) {
-    for (final id in mediaIds) {
-      unawaited(load(id));
+  void preloadTier(Iterable<MediaItem> items, ImageTier tier) {
+    for (final item in items) {
+      if (_tieredCache.contains(item.id, tier)) {
+        continue;
+      }
+      unawaited(
+        load(
+          item.id,
+          tier: tier,
+          originalWidth: item.width,
+          originalHeight: item.height,
+        ),
+      );
     }
   }
 
   void removeIds(Iterable<String> mediaIds) {
-    for (final id in mediaIds) {
-      _entries.remove(id);
-    }
+    _tieredCache.removeIds(mediaIds);
   }
 
   void clear() {
-    _entries.clear();
+    _tieredCache.clear();
     _inFlight.clear();
   }
 }
@@ -237,13 +278,19 @@ class DeckState {
     this.deck = const <MediaItem>[],
     this.trashTray = const <MediaItem>[],
     this.undoStack = const <SwipeHistoryEntry>[],
+    this.reviewedIds = const <String>{},
     this.lifetimeStats = LifetimeStats.empty,
     this.progression = ProgressionStats.empty,
     this.activeMode = CleanupMode.lightTable,
     this.sortMode = DeckSortMode.smartPurge,
     this.smartMlBoostEnabled = true,
+    this.neuralEmbeddingsEnabled = true,
+    this.isNeuralScanPaused = false,
+    this.embeddingEngineStatus = EmbeddingEngineStatus.uninitialized,
     this.indexingProgress = IndexingProgress.idle,
+    this.neuralIndexingProgress = IndexingProgress.idle,
     this.indexedPhotoCount = 0,
+    this.preferenceWeights = const <String, PreferenceWeight>{},
     this.currentCombo = 0,
     this.popSelectedIds = const <String>{},
     this.activeShowdownGroupId,
@@ -268,13 +315,19 @@ class DeckState {
   final List<MediaItem> deck;
   final List<MediaItem> trashTray;
   final List<SwipeHistoryEntry> undoStack;
+  final Set<String> reviewedIds;
   final LifetimeStats lifetimeStats;
   final ProgressionStats progression;
   final CleanupMode activeMode;
   final DeckSortMode sortMode;
   final bool smartMlBoostEnabled;
+  final bool neuralEmbeddingsEnabled;
+  final bool isNeuralScanPaused;
+  final EmbeddingEngineStatus embeddingEngineStatus;
   final IndexingProgress indexingProgress;
+  final IndexingProgress neuralIndexingProgress;
   final int indexedPhotoCount;
+  final Map<String, PreferenceWeight> preferenceWeights;
   final int currentCombo;
   final Set<String> popSelectedIds;
   final String? activeShowdownGroupId;
@@ -431,13 +484,19 @@ class DeckState {
     List<MediaItem>? deck,
     List<MediaItem>? trashTray,
     List<SwipeHistoryEntry>? undoStack,
+    Set<String>? reviewedIds,
     LifetimeStats? lifetimeStats,
     ProgressionStats? progression,
     CleanupMode? activeMode,
     DeckSortMode? sortMode,
     bool? smartMlBoostEnabled,
+    bool? neuralEmbeddingsEnabled,
+    bool? isNeuralScanPaused,
+    EmbeddingEngineStatus? embeddingEngineStatus,
     IndexingProgress? indexingProgress,
+    IndexingProgress? neuralIndexingProgress,
     int? indexedPhotoCount,
+    Map<String, PreferenceWeight>? preferenceWeights,
     int? currentCombo,
     Set<String>? popSelectedIds,
     String? activeShowdownGroupId,
@@ -463,13 +522,22 @@ class DeckState {
       deck: deck ?? this.deck,
       trashTray: trashTray ?? this.trashTray,
       undoStack: undoStack ?? this.undoStack,
+      reviewedIds: reviewedIds ?? this.reviewedIds,
       lifetimeStats: lifetimeStats ?? this.lifetimeStats,
       progression: progression ?? this.progression,
       activeMode: activeMode ?? this.activeMode,
       sortMode: sortMode ?? this.sortMode,
       smartMlBoostEnabled: smartMlBoostEnabled ?? this.smartMlBoostEnabled,
+      neuralEmbeddingsEnabled:
+          neuralEmbeddingsEnabled ?? this.neuralEmbeddingsEnabled,
+      isNeuralScanPaused: isNeuralScanPaused ?? this.isNeuralScanPaused,
+      embeddingEngineStatus:
+          embeddingEngineStatus ?? this.embeddingEngineStatus,
       indexingProgress: indexingProgress ?? this.indexingProgress,
+      neuralIndexingProgress:
+          neuralIndexingProgress ?? this.neuralIndexingProgress,
       indexedPhotoCount: indexedPhotoCount ?? this.indexedPhotoCount,
+      preferenceWeights: preferenceWeights ?? this.preferenceWeights,
       currentCombo: currentCombo ?? this.currentCombo,
       popSelectedIds: popSelectedIds ?? this.popSelectedIds,
       activeShowdownGroupId: clearActiveShowdownGroupId
@@ -495,6 +563,7 @@ class DeckController extends Notifier<DeckState> {
   late ReviewStore _store;
   late GalleryIndexer _indexer;
   late MlSignalProvider _mlProvider;
+  late EmbeddingProvider _embeddingProvider;
 
   /// Authoritative synchronous exclusion set (kept + trashed) preventing repeats.
   final Set<String> _reviewedIds = <String>{};
@@ -514,6 +583,7 @@ class DeckController extends Notifier<DeckState> {
     _store = ref.watch(reviewStoreProvider);
     _indexer = ref.watch(galleryIndexerProvider);
     _mlProvider = ref.watch(mlSignalProvider);
+    _embeddingProvider = ref.watch(embeddingProvider);
 
     ref.onDispose(() {
       _loadGeneration += 1;
@@ -593,6 +663,45 @@ class DeckController extends Notifier<DeckState> {
     return nextCombo;
   }
 
+  Future<void> _recordAdaptiveFeedback(
+    MediaItem item, {
+    required bool isRescue,
+  }) async {
+    final analysis = item.analysis;
+    if (analysis == null) {
+      return;
+    }
+    final featureKeys = AdaptiveLearner.extractFeatureKeys(
+      sceneLabels: analysis.sceneLabels,
+      primaryBadge: analysis.primaryBadge,
+      albumName: item.albumName,
+    );
+    if (featureKeys.isEmpty) {
+      return;
+    }
+    final updates = AdaptiveLearner.applyFeedback(
+      existingWeights: state.preferenceWeights,
+      featureKeys: featureKeys,
+      isRescue: isRescue,
+      nowMs: DateTime.now().millisecondsSinceEpoch,
+    );
+    if (updates.isEmpty) {
+      return;
+    }
+    final nextWeights = Map<String, PreferenceWeight>.of(state.preferenceWeights);
+    for (final entry in updates) {
+      nextWeights[entry.featureKey] = entry;
+    }
+    state = state.copyWith(preferenceWeights: nextWeights);
+    await _enqueueDb(() => _store.upsertPreferenceWeights(updates));
+  }
+
+  /// Explicitly teaches the on-device Adaptive Learner that the user rescued
+  /// an AI-suggested photo from Auto-Pilot.
+  Future<void> recordAutopilotRescue(MediaItem item) async {
+    await _recordAdaptiveFeedback(item, isRescue: true);
+  }
+
   Future<void> initialize() async {
     state = state.copyWith(isInitializing: true, clearError: true);
     try {
@@ -600,17 +709,24 @@ class DeckController extends Notifier<DeckState> {
         _gallery.getPermissionStatus(),
         _store.getLifetimeStats(),
         _store.getPreference(ReviewDatabase.prefSmartMlBoost),
+        _store.getPreference(ReviewDatabase.prefNeuralEmbeddings),
         _store.getIndexedAnalysisCount(),
         _store.getReviewedMediaIds(),
         _store.getProgressionStats(),
+        _store.getAllPreferenceWeights(),
       ]);
       final permission = results[0]! as GalleryPermissionStatus;
       final stats = results[1]! as LifetimeStats;
       final mlPref = results[2] as String?;
-      final indexedCount = (results[3] as int?) ?? 0;
-      final reviewedFromDb = results[4]! as Set<String>;
-      final progression = results[5]! as ProgressionStats;
+      final neuralPref = results[3] as String?;
+      final indexedCount = (results[4] as int?) ?? 0;
+      final reviewedFromDb = results[5]! as Set<String>;
+      final progression = results[6]! as ProgressionStats;
+      final preferenceWeights =
+          (results[7] as Map<String, PreferenceWeight>?) ??
+          const <String, PreferenceWeight>{};
       final mlEnabled = mlPref == null ? true : mlPref != 'false';
+      final neuralEnabled = neuralPref == null ? true : neuralPref != 'false';
 
       _reviewedIds.addAll(reviewedFromDb);
 
@@ -618,8 +734,12 @@ class DeckController extends Notifier<DeckState> {
         permissionStatus: permission,
         lifetimeStats: stats,
         smartMlBoostEnabled: mlEnabled,
+        neuralEmbeddingsEnabled: neuralEnabled,
+        embeddingEngineStatus: _embeddingProvider.engineStatus,
         indexedPhotoCount: indexedCount,
+        reviewedIds: Set<String>.unmodifiable(_reviewedIds),
         progression: progression,
+        preferenceWeights: preferenceWeights,
         isInitializing: false,
       );
       if (permission.hasMediaAccess) {
@@ -732,6 +852,7 @@ class DeckController extends Notifier<DeckState> {
       isLoadingAlbum: true,
       isLoadingMore: false,
       indexingProgress: IndexingProgress.idle,
+      neuralIndexingProgress: IndexingProgress.idle,
       clearError: true,
     );
 
@@ -786,6 +907,7 @@ class DeckController extends Notifier<DeckState> {
 
       state = state.copyWith(
         deck: sorted,
+        reviewedIds: Set<String>.unmodifiable(_reviewedIds),
         hasMorePages: hasMore,
         isLoadingAlbum: false,
       );
@@ -814,13 +936,53 @@ class DeckController extends Notifier<DeckState> {
       return;
     }
     unawaited(
-      _indexer.indexItems(
+      _indexer
+          .indexItems(
+            items: safeItems,
+            onProgress: (progress) {
+              if (generation != _loadGeneration) {
+                return;
+              }
+              state = state.copyWith(indexingProgress: progress);
+            },
+            onBatchUpdated: (analyses) {
+              if (generation != _loadGeneration) {
+                return;
+              }
+              _applyAnalysisUpdates(analyses);
+            },
+          )
+          .then((_) {
+            if (generation != _loadGeneration ||
+                !state.neuralEmbeddingsEnabled ||
+                state.isNeuralScanPaused) {
+              return;
+            }
+            _startNeuralIndexing(state.deck, generation);
+          }),
+    );
+  }
+
+  void _startNeuralIndexing(List<MediaItem> items, int generation) {
+    final safeItems = _sanitizeDeck(items);
+    if (safeItems.isEmpty ||
+        !state.neuralEmbeddingsEnabled ||
+        state.isNeuralScanPaused) {
+      return;
+    }
+    unawaited(
+      _indexer.indexNeuralEmbeddings(
         items: safeItems,
+        isPaused: () =>
+            state.isNeuralScanPaused || !state.neuralEmbeddingsEnabled,
         onProgress: (progress) {
           if (generation != _loadGeneration) {
             return;
           }
-          state = state.copyWith(indexingProgress: progress);
+          state = state.copyWith(
+            neuralIndexingProgress: progress,
+            embeddingEngineStatus: _embeddingProvider.engineStatus,
+          );
         },
         onBatchUpdated: (analyses) {
           if (generation != _loadGeneration) {
@@ -832,6 +994,16 @@ class DeckController extends Notifier<DeckState> {
     );
   }
 
+  void toggleNeuralScanPause() {
+    final nextPaused = !state.isNeuralScanPaused;
+    state = state.copyWith(isNeuralScanPaused: nextPaused);
+    if (nextPaused) {
+      _indexer.cancelNeural();
+    } else if (state.neuralEmbeddingsEnabled) {
+      _startNeuralIndexing(state.deck, _loadGeneration);
+    }
+  }
+
   void _applyAnalysisUpdates(
     Map<String, AnalysisResult> updates, {
     bool preserveTopCard = true,
@@ -840,7 +1012,7 @@ class DeckController extends Notifier<DeckState> {
       return;
     }
 
-    // Never allow background Tier 1 batches to re-introduce reviewed/staged items.
+    // Never allow background Tier 1 / Neural batches to re-introduce reviewed/staged items.
     final safeDeck = _sanitizeDeck(state.deck).map((item) {
       final analysis = updates[item.id];
       return analysis != null ? item.copyWith(analysis: analysis) : item;
@@ -873,7 +1045,7 @@ class DeckController extends Notifier<DeckState> {
     }
   }
 
-  /// Lazily runs Tier 2 ML Kit signals on the next 25 unreviewed cards.
+  /// Lazily runs Tier 2 ML Kit signals (Faces, OCR, Image Labeling) on the next 25 unreviewed cards.
   Future<void> enrichUpcomingTier2() {
     if (!state.smartMlBoostEnabled || state.deck.isEmpty) {
       return Future<void>.value();
@@ -927,11 +1099,12 @@ class DeckController extends Notifier<DeckState> {
         existing: existing,
         signals: signals,
         now: DateTime.now(),
+        preferenceWeights: state.preferenceWeights,
       );
 
       final updatedMap = <String, AnalysisResult>{item.id: merged};
-      final burstUpdates = _reclusterBurstGroupIfNeeded(item, merged);
-      updatedMap.addAll(burstUpdates);
+      final clusterUpdates = _reclusterGroupsIfNeeded(item, merged);
+      updatedMap.addAll(clusterUpdates);
 
       await _enqueueDb(
         () => _store.upsertAnalysisBatch(updatedMap.values.toList()),
@@ -959,79 +1132,150 @@ class DeckController extends Notifier<DeckState> {
     }
   }
 
-  Map<String, AnalysisResult> _reclusterBurstGroupIfNeeded(
+  Map<String, AnalysisResult> _reclusterGroupsIfNeeded(
     MediaItem updatedItem,
     AnalysisResult updatedAnalysis,
   ) {
-    final groupId = updatedAnalysis.burstGroupId;
-    if (groupId == null) {
-      return const <String, AnalysisResult>{};
-    }
-
-    final groupItems = _sanitizeDeck(state.deck).where((entry) {
-      if (entry.id == updatedItem.id) {
-        return true;
-      }
-      return entry.analysis?.burstGroupId == groupId;
-    }).toList();
-
-    if (groupItems.length < 2) {
-      return const <String, AnalysisResult>{};
-    }
-
-    final candidates = <ClusterCandidate>[];
-    final itemById = <String, MediaItem>{};
-    final analysisById = <String, AnalysisResult>{};
-
-    for (final entry in groupItems) {
-      final analysis =
-          entry.id == updatedItem.id ? updatedAnalysis : entry.analysis!;
-      itemById[entry.id] = entry;
-      analysisById[entry.id] = analysis;
-      candidates.add(
-        ClusterCandidate(
-          id: entry.id,
-          dHash: analysis.dHash,
-          createdAtMs: entry.createdAt.millisecondsSinceEpoch,
-          width: entry.width,
-          height: entry.height,
-          laplacianVar: analysis.laplacianVar,
-          eyesOpenProb: analysis.eyesOpenProb,
-          smileProb: analysis.smileProb,
-        ),
-      );
-    }
-
-    final assignments = BurstClusterer.cluster(candidates);
     final updates = <String, AnalysisResult>{};
     final now = DateTime.now();
 
-    for (final entry in assignments.entries) {
-      final id = entry.key;
-      final assignment = entry.value;
-      final base = analysisById[id]!;
-      if (base.isBurstBest == assignment.isBurstBest &&
-          base.isDuplicate == assignment.isDuplicate &&
-          base.duplicateCopyIndex == assignment.duplicateCopyIndex) {
-        continue;
+    // 1. Burst cluster re-crown when eye/smile signals arrive.
+    final burstGroupId = updatedAnalysis.burstGroupId;
+    if (burstGroupId != null) {
+      final groupItems = _sanitizeDeck(state.deck).where((entry) {
+        if (entry.id == updatedItem.id) {
+          return true;
+        }
+        return entry.analysis?.burstGroupId == burstGroupId;
+      }).toList();
+
+      if (groupItems.length >= 2) {
+        final candidates = <ClusterCandidate>[];
+        final itemById = <String, MediaItem>{};
+        final analysisById = <String, AnalysisResult>{};
+
+        for (final entry in groupItems) {
+          final analysis =
+              entry.id == updatedItem.id ? updatedAnalysis : entry.analysis!;
+          itemById[entry.id] = entry;
+          analysisById[entry.id] = analysis;
+          candidates.add(
+            ClusterCandidate(
+              id: entry.id,
+              dHash: analysis.dHash,
+              createdAtMs: entry.createdAt.millisecondsSinceEpoch,
+              width: entry.width,
+              height: entry.height,
+              laplacianVar: analysis.laplacianVar,
+              eyesOpenProb: analysis.eyesOpenProb,
+              smileProb: analysis.smileProb,
+            ),
+          );
+        }
+
+        final assignments = BurstClusterer.cluster(candidates);
+        for (final entry in assignments.entries) {
+          final id = entry.key;
+          final assignment = entry.value;
+          final base = analysisById[id]!;
+          if (base.isBurstBest == assignment.isBurstBest &&
+              base.isDuplicate == assignment.isDuplicate &&
+              base.duplicateCopyIndex == assignment.duplicateCopyIndex) {
+            continue;
+          }
+          final item = itemById[id]!;
+          final rescored = GalleryIndexer.mergeTier2Signals(
+            item: item,
+            existing: base.copyWith(
+              burstGroupId: assignment.burstGroupId,
+              clearBurstGroupId: assignment.burstGroupId == null,
+              isBurstBest: assignment.isBurstBest,
+              isDuplicate: assignment.isDuplicate,
+              duplicateGroupId: assignment.duplicateGroupId,
+              clearDuplicateGroupId: assignment.duplicateGroupId == null,
+              duplicateCopyIndex: assignment.duplicateCopyIndex,
+              duplicateCopyCount: assignment.duplicateCopyCount,
+            ),
+            signals: base.toTier2Signals(),
+            now: now,
+            preferenceWeights: state.preferenceWeights,
+          );
+          updates[id] = rescored.copyWith(tierCompleted: base.tierCompleted);
+        }
       }
-      final item = itemById[id]!;
-      final rescored = GalleryIndexer.mergeTier2Signals(
-        item: item,
-        existing: base.copyWith(
-          burstGroupId: assignment.burstGroupId,
-          clearBurstGroupId: assignment.burstGroupId == null,
-          isBurstBest: assignment.isBurstBest,
-          isDuplicate: assignment.isDuplicate,
-          duplicateGroupId: assignment.duplicateGroupId,
-          clearDuplicateGroupId: assignment.duplicateGroupId == null,
-          duplicateCopyIndex: assignment.duplicateCopyIndex,
-          duplicateCopyCount: assignment.duplicateCopyCount,
-        ),
-        signals: base.toTier2Signals(),
-        now: now,
-      );
-      updates[id] = rescored.copyWith(tierCompleted: base.tierCompleted);
+    }
+
+    // 2. Semantic lookalike cluster re-crown when eye/smile signals arrive.
+    final semGroupId = updatedAnalysis.semanticClusterId;
+    if (semGroupId != null) {
+      final groupItems = _sanitizeDeck(state.deck).where((entry) {
+        if (entry.id == updatedItem.id) {
+          return true;
+        }
+        return entry.analysis?.semanticClusterId == semGroupId;
+      }).toList();
+
+      if (groupItems.length >= 2) {
+        final candidates = <SemanticCandidate>[];
+        final itemById = <String, MediaItem>{};
+        final analysisById = <String, AnalysisResult>{};
+
+        for (final entry in groupItems) {
+          final analysis =
+              updates[entry.id] ??
+              (entry.id == updatedItem.id ? updatedAnalysis : entry.analysis!);
+          final vec = analysis.embeddingVec;
+          if (vec == null || vec.isEmpty) {
+            continue;
+          }
+          itemById[entry.id] = entry;
+          analysisById[entry.id] = analysis;
+          candidates.add(
+            SemanticCandidate(
+              id: entry.id,
+              embeddingVec: vec,
+              createdAtMs: entry.createdAt.millisecondsSinceEpoch,
+              width: entry.width,
+              height: entry.height,
+              laplacianVar: analysis.laplacianVar,
+              meanLuma: analysis.meanLuma,
+              stdLuma: analysis.stdLuma,
+              eyesOpenProb: analysis.eyesOpenProb,
+              smileProb: analysis.smileProb,
+              burstGroupId: analysis.burstGroupId,
+              duplicateGroupId: analysis.duplicateGroupId,
+            ),
+          );
+        }
+
+        if (candidates.length >= 2) {
+          final assignments = SemanticClusterer.cluster(candidates);
+          for (final entry in assignments.entries) {
+            final id = entry.key;
+            final assignment = entry.value;
+            final base = analysisById[id]!;
+            if (base.isClusterBest == assignment.isClusterBest &&
+                base.clusterBestMediaId == assignment.clusterBestMediaId) {
+              continue;
+            }
+            final item = itemById[id]!;
+            final rescored = GalleryIndexer.mergeTier2Signals(
+              item: item,
+              existing: base.copyWith(
+                semanticClusterId: assignment.semanticClusterId,
+                clearSemanticClusterId: assignment.semanticClusterId == null,
+                isClusterBest: assignment.isClusterBest,
+                clusterBestMediaId: assignment.clusterBestMediaId,
+                clearClusterBestMediaId: assignment.clusterBestMediaId == null,
+              ),
+              signals: base.toTier2Signals(),
+              now: now,
+              preferenceWeights: state.preferenceWeights,
+            );
+            updates[id] = rescored.copyWith(tierCompleted: base.tierCompleted);
+          }
+        }
+      }
     }
 
     return updates;
@@ -1053,6 +1297,11 @@ class DeckController extends Notifier<DeckState> {
       _syncShowdownSelection(forceReset: true);
     } else if (mode == CleanupMode.bossFight) {
       _ensureBossTargetInitialized();
+    } else if (mode == CleanupMode.autoPilot &&
+        state.neuralEmbeddingsEnabled &&
+        !state.isNeuralScanPaused &&
+        !state.neuralIndexingProgress.isRunning) {
+      _startNeuralIndexing(state.deck, _loadGeneration);
     }
   }
 
@@ -1171,6 +1420,7 @@ class DeckController extends Notifier<DeckState> {
       deck: nextDeck,
       trashTray: nextTray,
       undoStack: <SwipeHistoryEntry>[...state.undoStack, ...newUndo],
+      reviewedIds: Set<String>.unmodifiable(_reviewedIds),
       popSelectedIds: const <String>{},
       currentCombo: nextCombo,
       lastFeedback: stagedItems.isNotEmpty
@@ -1271,6 +1521,7 @@ class DeckController extends Notifier<DeckState> {
       deck: nextDeck,
       trashTray: nextTray,
       undoStack: <SwipeHistoryEntry>[...state.undoStack, ...newUndo],
+      reviewedIds: Set<String>.unmodifiable(_reviewedIds),
       clearActiveShowdownGroupId: true,
       showdownWinnerIds: const <String>{},
       currentCombo: nextCombo,
@@ -1340,10 +1591,61 @@ class DeckController extends Notifier<DeckState> {
       bossDamageBytes: nextBossDamage,
       lastFeedback: _nextFeedback(feedbackText, isPositive: false),
     );
+
+    final analysis = item.analysis;
+    if (analysis != null &&
+        AdaptiveLearner.shouldRecordManualTrash(
+          cullScore: analysis.cullScore,
+          ocrCategory: analysis.ocrCategory,
+        )) {
+      unawaited(_recordAdaptiveFeedback(item, isRescue: false));
+    }
+
     _syncShowdownSelection();
     unawaited(loadMoreIfNeeded());
     unawaited(enrichUpcomingTier2());
     return item;
+  }
+
+  /// Safely stages a batch of selected items into the Trash Tray (used by Auto-Pilot).
+  void stageBatchItems(List<MediaItem> items) {
+    if (items.isEmpty) {
+      return;
+    }
+    final batchIds = items.map((item) => item.id).toSet();
+    final nextDeck = _sanitizeDeck(state.deck, extraExcluded: batchIds);
+    final nextTray = _sortedNewestFirst(<MediaItem>[
+      ...state.trashTray.where((existing) => !batchIds.contains(existing.id)),
+      ...items,
+    ]);
+    final addedUndo = items.reversed.map(
+      (item) => SwipeHistoryEntry(item: item, action: SwipeActionType.trash),
+    );
+    final stagedBytes = items.fold<int>(0, (s, i) => s + i.sizeBytes);
+    final nextCombo = _registerDecision(count: items.length);
+
+    state = state.copyWith(
+      deck: nextDeck,
+      trashTray: nextTray,
+      undoStack: <SwipeHistoryEntry>[...state.undoStack, ...addedUndo],
+      currentCombo: nextCombo,
+      lastFeedback: _nextFeedback(
+        '+${ByteFormatter.format(stagedBytes)}',
+        isPositive: false,
+      ),
+    );
+    _syncShowdownSelection();
+  }
+
+  /// Stages [items] into the Trash Tray and invokes Cull's single native
+  /// Android batch Recycle Bin request. Cancelling preserves items in Trash Tray.
+  Future<TrashCommitResult> stageBatchAndCommitTrash(
+    List<MediaItem> items,
+  ) async {
+    if (items.isNotEmpty) {
+      stageBatchItems(items);
+    }
+    return commitTrash();
   }
 
   /// Permanently marks an arbitrary item as kept in memory AND SQLite.
@@ -1360,10 +1662,20 @@ class DeckController extends Notifier<DeckState> {
     state = state.copyWith(
       deck: nextDeck,
       undoStack: nextUndo,
+      reviewedIds: Set<String>.unmodifiable(_reviewedIds),
       currentCombo: nextCombo,
       lastFeedback: _nextFeedback('Vaulted', isPositive: true),
     );
     _syncShowdownSelection();
+
+    final analysis = item.analysis;
+    if (analysis != null &&
+        AdaptiveLearner.shouldRecordKeepAsRescue(
+          fromAutopilotRescue: false,
+          cullScore: analysis.cullScore,
+        )) {
+      unawaited(_recordAdaptiveFeedback(item, isRescue: true));
+    }
 
     await _enqueueDb(
       () => _store.markMedia(item.id, ReviewStatus.kept, item.sizeBytes),
@@ -1408,6 +1720,32 @@ class DeckController extends Notifier<DeckState> {
     }
   }
 
+  Future<void> setNeuralEmbeddingsEnabled(bool enabled) async {
+    state = state.copyWith(
+      neuralEmbeddingsEnabled: enabled,
+      isNeuralScanPaused: false,
+    );
+    await _enqueueDb(
+      () => _store.setPreference(
+        ReviewDatabase.prefNeuralEmbeddings,
+        enabled ? 'true' : 'false',
+      ),
+    );
+    if (!enabled) {
+      _indexer.cancelNeural();
+      state = state.copyWith(neuralIndexingProgress: IndexingProgress.idle);
+    } else {
+      _startNeuralIndexing(state.deck, _loadGeneration);
+    }
+  }
+
+  Future<void> resetLearnedPreferences() async {
+    state = state.copyWith(
+      preferenceWeights: const <String, PreferenceWeight>{},
+    );
+    await _enqueueDb(_store.clearPreferenceWeights);
+  }
+
   /// Clears ONLY media_analysis and re-indexes the current album without touching reviewed history.
   Future<void> reindexGalleryAnalysis() async {
     _tier2Generation += 1;
@@ -1422,6 +1760,7 @@ class DeckController extends Notifier<DeckState> {
       deck: _sortDeck(clearedDeck, state.sortMode),
       indexedPhotoCount: 0,
       indexingProgress: IndexingProgress.idle,
+      neuralIndexingProgress: IndexingProgress.idle,
     );
 
     _startBackgroundIndexing(state.deck, _loadGeneration);
@@ -1536,6 +1875,7 @@ class DeckController extends Notifier<DeckState> {
 
       state = state.copyWith(
         deck: nextDeck,
+        reviewedIds: Set<String>.unmodifiable(_reviewedIds),
         hasMorePages: hasMore,
         isLoadingMore: false,
       );
@@ -1621,6 +1961,7 @@ class DeckController extends Notifier<DeckState> {
         state = state.copyWith(
           deck: <MediaItem>[entry.item, ...filteredDeck],
           undoStack: nextUndo,
+          reviewedIds: Set<String>.unmodifiable(_reviewedIds),
         );
         await _enqueueDb(() => _store.deleteReviewedMedia(entry.item.id));
       case SwipeActionType.skip:
@@ -1801,8 +2142,10 @@ class DeckController extends Notifier<DeckState> {
     }
 
     state = state.copyWith(
+      deck: _sanitizeDeck(state.deck),
       trashTray: remainingItems,
       undoStack: nextUndo,
+      reviewedIds: Set<String>.unmodifiable(_reviewedIds),
       lifetimeStats: updatedStats,
       progression: updatedProgression,
       albums: decrementedAlbums,
@@ -1819,6 +2162,7 @@ class DeckController extends Notifier<DeckState> {
 
   Future<void> resetReviewedHistory() async {
     _reviewedIds.clear();
+    state = state.copyWith(reviewedIds: const <String>{});
     await _enqueueDb(_store.resetReviewedHistory);
     final album = state.selectedAlbum;
     if (album != null) {
@@ -1871,6 +2215,7 @@ extension on AnalysisResult {
       eyesOpenProb: eyesOpenProb,
       smileProb: smileProb,
       ocrCategory: ocrCategory,
+      sceneLabels: sceneLabels,
     );
   }
 }

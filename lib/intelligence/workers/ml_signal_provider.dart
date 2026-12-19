@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:google_mlkit_face_detection/google_mlkit_face_detection.dart';
+import 'package:google_mlkit_image_labeling/google_mlkit_image_labeling.dart';
 import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
 
 import '../../data/models/media_item.dart';
@@ -21,10 +22,14 @@ abstract class MlSignalProvider {
 class MlKitSignalProvider implements MlSignalProvider {
   MlKitSignalProvider(this._gallery);
 
+  static const double imageLabelConfidenceThreshold = 0.65;
+  static const int maxSceneLabels = 5;
+
   final GalleryRepository _gallery;
 
   FaceDetector? _faceDetector;
   TextRecognizer? _textRecognizer;
+  ImageLabeler? _imageLabeler;
   bool _disposed = false;
 
   FaceDetector get _ensureFaceDetector {
@@ -39,6 +44,14 @@ class MlKitSignalProvider implements MlSignalProvider {
   TextRecognizer get _ensureTextRecognizer {
     return _textRecognizer ??= TextRecognizer(
       script: TextRecognitionScript.latin,
+    );
+  }
+
+  ImageLabeler get _ensureImageLabeler {
+    return _imageLabeler ??= ImageLabeler(
+      options: ImageLabelerOptions(
+        confidenceThreshold: imageLabelConfidenceThreshold,
+      ),
     );
   }
 
@@ -57,10 +70,6 @@ class MlKitSignalProvider implements MlSignalProvider {
       stdLuma: stdLuma,
     );
     final shouldRunFaces = !isScreenshot;
-
-    if (!shouldRunFaces && !shouldRunOcr) {
-      return Tier2Signals.empty;
-    }
 
     try {
       final file = await _gallery.getMediaFile(item.id);
@@ -84,9 +93,27 @@ class MlKitSignalProvider implements MlSignalProvider {
       }
 
       var ocrCategory = OcrCategory.none;
+      var ocrText = '';
       if (shouldRunOcr && !_disposed) {
         final recognized = await _ensureTextRecognizer.processImage(inputImage);
-        ocrCategory = OcrClassifier.classify(recognized.text);
+        ocrText = recognized.text;
+        ocrCategory = OcrClassifier.classify(ocrText);
+      }
+
+      final sceneLabels = <String>[];
+      if (!_disposed) {
+        final labels = await _ensureImageLabeler.processImage(inputImage);
+        labels.sort((a, b) => b.confidence.compareTo(a.confidence));
+        for (final entry in labels) {
+          final text = entry.label.trim().toLowerCase();
+          if (text.isEmpty || sceneLabels.contains(text)) {
+            continue;
+          }
+          sceneLabels.add(text);
+          if (sceneLabels.length >= maxSceneLabels) {
+            break;
+          }
+        }
       }
 
       return Tier2Signals(
@@ -94,6 +121,8 @@ class MlKitSignalProvider implements MlSignalProvider {
         eyesOpenProb: eyesOpenProb,
         smileProb: smileProb,
         ocrCategory: ocrCategory,
+        ocrText: ocrText,
+        sceneLabels: sceneLabels,
       );
     } catch (_) {
       return Tier2Signals.empty;
@@ -130,11 +159,16 @@ class MlKitSignalProvider implements MlSignalProvider {
     _faceDetector = null;
     final textRecognizer = _textRecognizer;
     _textRecognizer = null;
+    final imageLabeler = _imageLabeler;
+    _imageLabeler = null;
     if (faceDetector != null) {
       await faceDetector.close();
     }
     if (textRecognizer != null) {
       await textRecognizer.close();
+    }
+    if (imageLabeler != null) {
+      await imageLabeler.close();
     }
   }
 }
