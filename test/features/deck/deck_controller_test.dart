@@ -27,7 +27,7 @@ void main() {
         sizeBytes: 4 * 1024 * 1024,
         width: 4000,
         height: 3000,
-        createdAt: DateTime(2026, 12, 10),
+        createdAt: DateTime(2026, 12, 15),
         albumId: 'all',
       ),
       MediaItem(
@@ -35,7 +35,7 @@ void main() {
         sizeBytes: 6 * 1024 * 1024,
         width: 3024,
         height: 4032,
-        createdAt: DateTime(2026, 12, 12),
+        createdAt: DateTime(2026, 12, 14),
         albumId: 'all',
       ),
       MediaItem(
@@ -43,7 +43,7 @@ void main() {
         sizeBytes: 10 * 1024 * 1024,
         width: 1920,
         height: 1080,
-        createdAt: DateTime(2026, 12, 14),
+        createdAt: DateTime(2026, 12, 12),
         albumId: 'all',
       ),
       MediaItem(
@@ -51,7 +51,7 @@ void main() {
         sizeBytes: 2 * 1024 * 1024,
         width: 1080,
         height: 2400,
-        createdAt: DateTime(2026, 12, 15),
+        createdAt: DateTime(2026, 12, 10),
         albumId: 'all',
       ),
     ];
@@ -66,6 +66,10 @@ void main() {
       overrides: [
         galleryRepositoryProvider.overrideWithValue(gallery),
         reviewStoreProvider.overrideWithValue(store),
+        mlSignalProvider.overrideWithValue(FakeMlSignalProvider()),
+        galleryIndexerProvider.overrideWithValue(
+          createNoopIndexer(gallery: gallery, store: store),
+        ),
       ],
     );
 
@@ -93,7 +97,7 @@ void main() {
     expect(readState().stagedCount, 2);
     expect(readState().stagedBytes, 10 * 1024 * 1024);
     // Trash tray stays sorted newest-first.
-    expect(readState().trashTray.map((item) => item.id).toList(), <String>['p2', 'p1']);
+    expect(readState().trashTray.map((item) => item.id).toList(), <String>['p1', 'p2']);
   });
 
   test('swiping right persists kept status and removes item from deck', () async {

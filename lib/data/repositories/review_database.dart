@@ -1,6 +1,7 @@
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
+import '../../intelligence/models/analysis_result.dart';
 import '../models/media_item.dart';
 import '../models/review_status.dart';
 import '../models/session_summary.dart';
@@ -34,17 +35,46 @@ abstract class ReviewStore {
   Future<LifetimeStats> getLifetimeStats();
 
   Future<void> resetReviewedHistory();
+
+  Future<Map<String, AnalysisResult>> getAllAnalyses();
+
+  Future<Map<String, AnalysisResult>> getAnalysesForIds(
+    Iterable<String> mediaIds,
+  );
+
+  Future<void> upsertAnalysisBatch(List<AnalysisResult> results);
+
+  Future<int> getIndexedAnalysisCount();
+
+  Future<void> clearMediaAnalysis();
+
+  Future<String?> getPreference(String key);
+
+  Future<void> setPreference(String key, String value);
 }
 
 class ReviewDatabase implements ReviewStore {
-  ReviewDatabase({this._database});
+  ReviewDatabase({
+    this._database,
+    this._databasePath,
+    this._databaseFactory,
+  });
 
   static const String _dbName = 'cull_reviews.db';
-  static const int _dbVersion = 1;
+  static const int dbVersion = 2;
 
   static const String tableReviewedMedia = 'reviewed_media';
   static const String tableCleanupHistory = 'cleanup_history';
+  static const String tableMediaAnalysis = 'media_analysis';
+  static const String tableAppPreferences = 'app_preferences';
 
+  static const String indexAnalysisScore = 'idx_analysis_score';
+  static const String indexAnalysisBurst = 'idx_analysis_burst';
+
+  static const String prefSmartMlBoost = 'smart_ml_boost';
+
+  final String? _databasePath;
+  final DatabaseFactory? _databaseFactory;
   Database? _database;
 
   Future<Database> get database async {
@@ -52,31 +82,84 @@ class ReviewDatabase implements ReviewStore {
     if (existing != null) {
       return existing;
     }
-    final dbPath = p.join(await getDatabasesPath(), _dbName);
-    final opened = await openDatabase(
+    final factory = _databaseFactory ?? databaseFactory;
+    final dbPath =
+        _databasePath ?? p.join(await factory.getDatabasesPath(), _dbName);
+    final opened = await factory.openDatabase(
       dbPath,
-      version: _dbVersion,
-      onCreate: (db, version) async {
-        await db.execute('''
-          CREATE TABLE $tableReviewedMedia (
-            media_id TEXT PRIMARY KEY,
-            status TEXT NOT NULL,
-            size_bytes INTEGER NOT NULL,
-            reviewed_at INTEGER NOT NULL
-          )
-        ''');
-        await db.execute('''
-          CREATE TABLE $tableCleanupHistory (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            deleted_count INTEGER NOT NULL,
-            freed_bytes INTEGER NOT NULL,
-            completed_at INTEGER NOT NULL
-          )
-        ''');
-      },
+      options: OpenDatabaseOptions(
+        version: dbVersion,
+        onCreate: (db, version) async {
+          await _createV1Tables(db);
+          await _createV2Tables(db);
+        },
+        onUpgrade: (db, oldVersion, newVersion) async {
+          if (oldVersion < 2) {
+            await _createV2Tables(db);
+          }
+        },
+      ),
     );
     _database = opened;
     return opened;
+  }
+
+  static Future<void> _createV1Tables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS $tableReviewedMedia (
+        media_id TEXT PRIMARY KEY,
+        status TEXT NOT NULL,
+        size_bytes INTEGER NOT NULL,
+        reviewed_at INTEGER NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS $tableCleanupHistory (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        deleted_count INTEGER NOT NULL,
+        freed_bytes INTEGER NOT NULL,
+        completed_at INTEGER NOT NULL
+      )
+    ''');
+  }
+
+  static Future<void> _createV2Tables(Database db) async {
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS $tableMediaAnalysis (
+        media_id TEXT PRIMARY KEY,
+        modified_at INTEGER NOT NULL,
+        dhash INTEGER NOT NULL,
+        laplacian_var REAL NOT NULL,
+        mean_luma REAL NOT NULL,
+        std_luma REAL NOT NULL,
+        burst_group_id TEXT,
+        is_burst_best INTEGER NOT NULL DEFAULT 0,
+        is_duplicate INTEGER NOT NULL DEFAULT 0,
+        is_heavy_hitter INTEGER NOT NULL DEFAULT 0,
+        face_count INTEGER NOT NULL DEFAULT 0,
+        eyes_open_prob REAL,
+        smile_prob REAL,
+        ocr_category TEXT NOT NULL DEFAULT 'none',
+        cull_score INTEGER NOT NULL,
+        primary_badge TEXT NOT NULL DEFAULT 'none',
+        tier_completed INTEGER NOT NULL DEFAULT 1,
+        analyzed_at INTEGER NOT NULL
+      )
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS $indexAnalysisScore
+      ON $tableMediaAnalysis(cull_score DESC)
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS $indexAnalysisBurst
+      ON $tableMediaAnalysis(burst_group_id)
+    ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS $tableAppPreferences (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      )
+    ''');
   }
 
   @override
@@ -200,6 +283,110 @@ class ReviewDatabase implements ReviewStore {
   Future<void> resetReviewedHistory() async {
     final db = await database;
     await db.delete(tableReviewedMedia);
+  }
+
+  @override
+  Future<Map<String, AnalysisResult>> getAllAnalyses() async {
+    final db = await database;
+    final rows = await db.query(tableMediaAnalysis);
+    final map = <String, AnalysisResult>{};
+    for (final row in rows) {
+      final result = AnalysisResult.fromMap(row);
+      map[result.mediaId] = result;
+    }
+    return map;
+  }
+
+  @override
+  Future<Map<String, AnalysisResult>> getAnalysesForIds(
+    Iterable<String> mediaIds,
+  ) async {
+    final ids = mediaIds.toList(growable: false);
+    if (ids.isEmpty) {
+      return const <String, AnalysisResult>{};
+    }
+
+    final db = await database;
+    final map = <String, AnalysisResult>{};
+    const chunkSize = 400;
+    for (var start = 0; start < ids.length; start += chunkSize) {
+      final end = (start + chunkSize < ids.length)
+          ? start + chunkSize
+          : ids.length;
+      final chunk = ids.sublist(start, end);
+      final placeholders = List<String>.filled(chunk.length, '?').join(',');
+      final rows = await db.query(
+        tableMediaAnalysis,
+        where: 'media_id IN ($placeholders)',
+        whereArgs: chunk,
+      );
+      for (final row in rows) {
+        final result = AnalysisResult.fromMap(row);
+        map[result.mediaId] = result;
+      }
+    }
+    return map;
+  }
+
+  @override
+  Future<void> upsertAnalysisBatch(List<AnalysisResult> results) async {
+    if (results.isEmpty) {
+      return;
+    }
+    final db = await database;
+    final batch = db.batch();
+    for (final result in results) {
+      batch.insert(
+        tableMediaAnalysis,
+        result.toMap(),
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    }
+    await batch.commit(noResult: true);
+  }
+
+  @override
+  Future<int> getIndexedAnalysisCount() async {
+    final db = await database;
+    final rows = await db.rawQuery(
+      'SELECT COUNT(*) AS count FROM $tableMediaAnalysis',
+    );
+    if (rows.isEmpty) {
+      return 0;
+    }
+    return (rows.first['count'] as num?)?.toInt() ?? 0;
+  }
+
+  @override
+  Future<void> clearMediaAnalysis() async {
+    final db = await database;
+    await db.delete(tableMediaAnalysis);
+  }
+
+  @override
+  Future<String?> getPreference(String key) async {
+    final db = await database;
+    final rows = await db.query(
+      tableAppPreferences,
+      columns: const <String>['value'],
+      where: 'key = ?',
+      whereArgs: <Object>[key],
+      limit: 1,
+    );
+    if (rows.isEmpty) {
+      return null;
+    }
+    return rows.first['value'] as String?;
+  }
+
+  @override
+  Future<void> setPreference(String key, String value) async {
+    final db = await database;
+    await db.insert(
+      tableAppPreferences,
+      <String, Object>{'key': key, 'value': value},
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
   }
 
   Future<void> close() async {

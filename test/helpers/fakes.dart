@@ -7,6 +7,11 @@ import 'package:cull/data/models/review_status.dart';
 import 'package:cull/data/models/session_summary.dart';
 import 'package:cull/data/repositories/gallery_repository.dart';
 import 'package:cull/data/repositories/review_database.dart';
+import 'package:cull/intelligence/models/analysis_result.dart';
+import 'package:cull/intelligence/models/tier2_signals.dart';
+import 'package:cull/intelligence/workers/gallery_indexer.dart';
+import 'package:cull/intelligence/workers/ml_signal_provider.dart';
+import 'package:cull/intelligence/workers/tier1_isolate_worker.dart';
 
 /// Valid 1x1 transparent PNG so Image.memory decodes cleanly in widget tests.
 final Uint8List kTestPngBytes = base64Decode(
@@ -18,8 +23,8 @@ class FakeGalleryRepository implements GalleryRepository {
     this.permissionStatus = GalleryPermissionStatus.granted,
     List<MediaAlbum>? albums,
     Map<String, List<MediaItem>>? mediaByAlbum,
-  })  : albums = albums ?? const <MediaAlbum>[],
-        mediaByAlbum = mediaByAlbum ?? <String, List<MediaItem>>{};
+  }) : albums = albums ?? const <MediaAlbum>[],
+       mediaByAlbum = mediaByAlbum ?? <String, List<MediaItem>>{};
 
   GalleryPermissionStatus permissionStatus;
   List<MediaAlbum> albums;
@@ -65,8 +70,7 @@ class FakeGalleryRepository implements GalleryRepository {
     String mediaId, {
     int width = 900,
     int height = 1200,
-  }) async =>
-      kTestPngBytes;
+  }) async => kTestPngBytes;
 
   @override
   Future<File?> getMediaFile(String mediaId) async => null;
@@ -86,6 +90,8 @@ class FakeGalleryRepository implements GalleryRepository {
 class FakeReviewStore implements ReviewStore {
   final Map<String, ReviewStatus> reviewed = <String, ReviewStatus>{};
   final List<CleanupHistoryEntry> cleanupHistory = <CleanupHistoryEntry>[];
+  final Map<String, AnalysisResult> analyses = <String, AnalysisResult>{};
+  final Map<String, String> preferences = <String, String>{};
 
   @override
   Future<Set<String>> getKeptMediaIds() async {
@@ -154,4 +160,87 @@ class FakeReviewStore implements ReviewStore {
   Future<void> resetReviewedHistory() async {
     reviewed.clear();
   }
+
+  @override
+  Future<Map<String, AnalysisResult>> getAllAnalyses() async =>
+      Map<String, AnalysisResult>.of(analyses);
+
+  @override
+  Future<Map<String, AnalysisResult>> getAnalysesForIds(
+    Iterable<String> mediaIds,
+  ) async {
+    final out = <String, AnalysisResult>{};
+    for (final id in mediaIds) {
+      final result = analyses[id];
+      if (result != null) {
+        out[id] = result;
+      }
+    }
+    return out;
+  }
+
+  @override
+  Future<void> upsertAnalysisBatch(List<AnalysisResult> results) async {
+    for (final result in results) {
+      analyses[result.mediaId] = result;
+    }
+  }
+
+  @override
+  Future<int> getIndexedAnalysisCount() async => analyses.length;
+
+  @override
+  Future<void> clearMediaAnalysis() async {
+    analyses.clear();
+  }
+
+  @override
+  Future<String?> getPreference(String key) async => preferences[key];
+
+  @override
+  Future<void> setPreference(String key, String value) async {
+    preferences[key] = value;
+  }
+}
+
+class FakeMlSignalProvider implements MlSignalProvider {
+  FakeMlSignalProvider({
+    this.signalsById = const <String, Tier2Signals>{},
+  });
+
+  final Map<String, Tier2Signals> signalsById;
+  int callCount = 0;
+  final List<String> analyzedIds = <String>[];
+  bool disposed = false;
+
+  @override
+  Future<Tier2Signals> analyze(
+    MediaItem item, {
+    required double stdLuma,
+  }) async {
+    callCount += 1;
+    analyzedIds.add(item.id);
+    return signalsById[item.id] ?? Tier2Signals.empty;
+  }
+
+  @override
+  Future<void> dispose() async {
+    disposed = true;
+  }
+}
+
+GalleryIndexer createNoopIndexer({
+  required GalleryRepository gallery,
+  required ReviewStore store,
+}) {
+  return GalleryIndexer(
+    gallery: gallery,
+    store: store,
+    yieldDelay: Duration.zero,
+    tier1Runner: (batch) async => batch
+        .map(
+          (item) => Tier1WorkOutput(mediaId: item.mediaId, metrics: null),
+        )
+        .toList(),
+  );
 }

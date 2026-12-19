@@ -1,5 +1,7 @@
 import 'package:flutter/foundation.dart';
 
+import '../../intelligence/models/analysis_result.dart';
+
 enum AlbumCategory {
   all,
   screenshots,
@@ -66,9 +68,12 @@ class MediaItem {
     required this.height,
     required this.createdAt,
     required this.albumId,
+    this.albumName = '',
+    this.modifiedAt,
     this.title,
     this.isVideo = false,
     this.durationSeconds = 0,
+    this.analysis,
   });
 
   final String id;
@@ -77,9 +82,14 @@ class MediaItem {
   final int height;
   final DateTime createdAt;
   final String albumId;
+  final String albumName;
+  final DateTime? modifiedAt;
   final String? title;
   final bool isVideo;
   final int durationSeconds;
+  final AnalysisResult? analysis;
+
+  int get modifiedAtMs => (modifiedAt ?? createdAt).millisecondsSinceEpoch;
 
   String get resolutionLabel {
     if (width <= 0 || height <= 0) {
@@ -116,6 +126,28 @@ class MediaItem {
     return '$minutes:${seconds.toString().padLeft(2, '0')}';
   }
 
+  MediaItem copyWith({
+    String? albumName,
+    DateTime? modifiedAt,
+    AnalysisResult? analysis,
+    bool clearAnalysis = false,
+  }) {
+    return MediaItem(
+      id: id,
+      sizeBytes: sizeBytes,
+      width: width,
+      height: height,
+      createdAt: createdAt,
+      albumId: albumId,
+      albumName: albumName ?? this.albumName,
+      modifiedAt: modifiedAt ?? this.modifiedAt,
+      title: title,
+      isVideo: isVideo,
+      durationSeconds: durationSeconds,
+      analysis: clearAnalysis ? null : (analysis ?? this.analysis),
+    );
+  }
+
   @override
   bool operator ==(Object other) {
     if (identical(this, other)) {
@@ -128,21 +160,27 @@ class MediaItem {
         other.height == height &&
         other.createdAt == createdAt &&
         other.albumId == albumId &&
+        other.albumName == albumName &&
+        other.modifiedAt == modifiedAt &&
         other.title == title &&
         other.isVideo == isVideo &&
-        other.durationSeconds == durationSeconds;
+        other.durationSeconds == durationSeconds &&
+        other.analysis == analysis;
   }
 
   @override
   int get hashCode => Object.hash(
-        id,
-        sizeBytes,
-        width,
-        height,
-        createdAt,
-        albumId,
-        title,
-        isVideo,
-        durationSeconds,
-      );
+    id,
+    sizeBytes,
+    width,
+    height,
+    createdAt,
+    albumId,
+    albumName,
+    modifiedAt,
+    title,
+    isVideo,
+    durationSeconds,
+    analysis,
+  );
 }

@@ -7,6 +7,8 @@ import 'package:flutter/services.dart';
 import '../../../core/theme/app_theme.dart';
 import '../../../core/utils/byte_formatter.dart';
 import '../../../data/models/media_item.dart';
+import '../../../intelligence/models/analysis_result.dart';
+import '../../../intelligence/models/cull_badge.dart';
 import '../deck_controller.dart';
 
 enum SwipeDirection { left, right, up }
@@ -460,10 +462,20 @@ class _SwipeCard extends StatelessWidget {
                   ),
                 ),
               ),
+              if (item.analysis != null && item.analysis!.shouldDisplayPill)
+                Positioned(
+                  top: 14,
+                  left: 14,
+                  right: item.isVideo ? 86 : 14,
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: _CardIntelligencePill(analysis: item.analysis!),
+                  ),
+                ),
               if (item.isVideo)
                 Positioned(
-                  top: 16,
-                  left: 16,
+                  top: 14,
+                  right: 14,
                   child: Container(
                     padding: const EdgeInsets.symmetric(
                       horizontal: 10,
@@ -678,6 +690,93 @@ class _CardThumbnailState extends State<_CardThumbnail> {
       );
     }
     return _PlaceholderSurface(failed: _failed);
+  }
+}
+
+class _CardIntelligencePill extends StatelessWidget {
+  const _CardIntelligencePill({required this.analysis});
+
+  final AnalysisResult analysis;
+
+  @override
+  Widget build(BuildContext context) {
+    final tierColor = Color(analysis.scoreTier.argb);
+    final badge = analysis.primaryBadge;
+    final label = analysis.badgeLabel;
+    final isDocument = badge == CullBadge.possibleDocument;
+
+    return Container(
+      key: const ValueKey<String>('card-intelligence-pill'),
+      padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+      decoration: BoxDecoration(
+        color: Colors.black.withValues(alpha: 0.68),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(
+          color: tierColor.withValues(alpha: 0.52),
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          if (isDocument)
+            Icon(
+              Icons.shield_rounded,
+              size: 13.5,
+              color: tierColor,
+            )
+          else
+            Container(
+              width: 7,
+              height: 7,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: tierColor,
+              ),
+            ),
+          const SizedBox(width: 6),
+          Text(
+            '${analysis.cullScore}',
+            style: TextStyle(
+              fontSize: 12.5,
+              fontWeight: FontWeight.w700,
+              fontFeatures: const <FontFeature>[
+                FontFeature.tabularFigures(),
+              ],
+              color: tierColor,
+            ),
+          ),
+          if (label.isNotEmpty) ...<Widget>[
+            const Text(
+              ' · ',
+              style: TextStyle(
+                fontSize: 12,
+                color: AppColors.textMuted,
+              ),
+            ),
+            Flexible(
+              child: Text(
+                label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.textPrimary,
+                ),
+              ),
+            ),
+          ],
+          if (analysis.isHeavyHitter) ...<Widget>[
+            const SizedBox(width: 6),
+            const Icon(
+              Icons.sd_storage_outlined,
+              size: 12.5,
+              color: AppColors.skip,
+            ),
+          ],
+        ],
+      ),
+    );
   }
 }
 

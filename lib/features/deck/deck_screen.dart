@@ -8,6 +8,7 @@ import '../../core/theme/app_theme.dart';
 import '../../core/utils/byte_formatter.dart';
 import '../../data/models/media_item.dart';
 import '../../data/models/review_status.dart';
+import '../../intelligence/workers/gallery_indexer.dart';
 import '../settings/settings_sheet.dart';
 import '../tray/trash_tray_screen.dart';
 import 'deck_controller.dart';
@@ -54,6 +55,28 @@ class _DeckScreenState extends ConsumerState<DeckScreen> {
         builder: (_) => const TrashTrayScreen(),
       ),
     );
+  }
+
+  Future<void> _handleQuickSweep() async {
+    final state = ref.read(deckControllerProvider);
+    final junkItems = state.highConfidenceJunkItems;
+    if (junkItems.isEmpty) {
+      return;
+    }
+
+    final confirmed = await _QuickSweepSheet.show(
+      context,
+      items: junkItems,
+      totalBytes: state.quickSweepBytes,
+      thumbnailCache: ref.read(thumbnailCacheProvider),
+    );
+    if (confirmed != true || !mounted) {
+      return;
+    }
+
+    unawaited(HapticFeedback.mediumImpact());
+    ref.read(deckControllerProvider.notifier).quickSweepStageJunk();
+    await _openTrashTray();
   }
 
   Future<void> _handleUndo() async {
@@ -105,6 +128,16 @@ class _DeckScreenState extends ConsumerState<DeckScreen> {
                 onTapAlbum: _openAlbumPicker,
                 onTapTray: _openTrashTray,
                 onTapSettings: () => SettingsSheet.show(context),
+              ),
+              _IndexingBar(progress: state.indexingProgress),
+              _SmartPurgeToolbar(
+                sortMode: state.sortMode,
+                quickSweepCount: state.quickSweepCount,
+                quickSweepBytes: state.quickSweepBytes,
+                showQuickSweep: state.canQuickSweep,
+                onToggleSort: () =>
+                    ref.read(deckControllerProvider.notifier).toggleSortMode(),
+                onQuickSweep: _handleQuickSweep,
               ),
               if (state.permissionStatus == GalleryPermissionStatus.limited)
                 Padding(
@@ -408,6 +441,306 @@ class _TrashTrayPill extends StatelessWidget {
                         ? AppColors.textPrimary
                         : AppColors.textSecondary,
                   ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _IndexingBar extends StatelessWidget {
+  const _IndexingBar({required this.progress});
+
+  final IndexingProgress progress;
+
+  @override
+  Widget build(BuildContext context) {
+    final active = progress.isRunning && progress.total > 0;
+    return AnimatedOpacity(
+      opacity: active ? 1 : 0,
+      duration: const Duration(milliseconds: 280),
+      child: active
+          ? Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                SizedBox(
+                  height: 2,
+                  child: LinearProgressIndicator(
+                    value: progress.fraction,
+                    backgroundColor: AppColors.surfaceElevated,
+                    valueColor: const AlwaysStoppedAnimation<Color>(
+                      AppColors.keep,
+                    ),
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(top: 4, right: 16),
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: Text(
+                      'Analyzing ${progress.completed} / ${progress.total}',
+                      style: const TextStyle(
+                        fontSize: 10.5,
+                        fontWeight: FontWeight.w500,
+                        color: AppColors.textMuted,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            )
+          : const SizedBox(height: 2),
+    );
+  }
+}
+
+class _SmartPurgeToolbar extends StatelessWidget {
+  const _SmartPurgeToolbar({
+    required this.sortMode,
+    required this.quickSweepCount,
+    required this.quickSweepBytes,
+    required this.showQuickSweep,
+    required this.onToggleSort,
+    required this.onQuickSweep,
+  });
+
+  final DeckSortMode sortMode;
+  final int quickSweepCount;
+  final int quickSweepBytes;
+  final bool showQuickSweep;
+  final VoidCallback onToggleSort;
+  final VoidCallback onQuickSweep;
+
+  @override
+  Widget build(BuildContext context) {
+    final isSmart = sortMode == DeckSortMode.smartPurge;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 2, 16, 6),
+      child: Row(
+        children: <Widget>[
+          Material(
+            color: AppColors.surface,
+            borderRadius: BorderRadius.circular(18),
+            child: InkWell(
+              key: const ValueKey<String>('sort-toggle-pill'),
+              onTap: onToggleSort,
+              borderRadius: BorderRadius.circular(18),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 6),
+                decoration: BoxDecoration(
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(
+                    color: isSmart
+                        ? AppColors.keep.withValues(alpha: 0.4)
+                        : AppColors.border,
+                  ),
+                ),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: <Widget>[
+                    Icon(
+                      isSmart
+                          ? Icons.auto_awesome_rounded
+                          : Icons.schedule_rounded,
+                      size: 13.5,
+                      color: isSmart ? AppColors.keep : AppColors.textSecondary,
+                    ),
+                    const SizedBox(width: 5),
+                    Text(
+                      isSmart ? 'Smart Purge' : 'Newest First',
+                      style: const TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: AppColors.textPrimary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          const Spacer(),
+          if (showQuickSweep)
+            Flexible(
+              child: Material(
+                color: AppColors.trash.withValues(alpha: 0.16),
+                borderRadius: BorderRadius.circular(18),
+                child: InkWell(
+                  key: const ValueKey<String>('quick-sweep-pill'),
+                  onTap: onQuickSweep,
+                  borderRadius: BorderRadius.circular(18),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 11,
+                      vertical: 6,
+                    ),
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(18),
+                      border: Border.all(
+                        color: AppColors.trash.withValues(alpha: 0.55),
+                      ),
+                    ),
+                    child: Text(
+                      'Quick Sweep $quickSweepCount Junk '
+                      '(${ByteFormatter.format(quickSweepBytes)})',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                        color: AppColors.trash,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _QuickSweepSheet extends StatelessWidget {
+  const _QuickSweepSheet({
+    required this.items,
+    required this.totalBytes,
+    required this.thumbnailCache,
+  });
+
+  final List<MediaItem> items;
+  final int totalBytes;
+  final ThumbnailCache thumbnailCache;
+
+  static Future<bool?> show(
+    BuildContext context, {
+    required List<MediaItem> items,
+    required int totalBytes,
+    required ThumbnailCache thumbnailCache,
+  }) {
+    return showModalBottomSheet<bool>(
+      context: context,
+      backgroundColor: AppColors.surface,
+      builder: (_) => _QuickSweepSheet(
+        items: items,
+        totalBytes: totalBytes,
+        thumbnailCache: thumbnailCache,
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final preview = items.take(6).toList();
+    final formatted = ByteFormatter.format(totalBytes);
+
+    return Container(
+      decoration: const BoxDecoration(
+        color: AppColors.surface,
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+        border: Border(
+          top: BorderSide(color: AppColors.border),
+          left: BorderSide(color: AppColors.border),
+          right: BorderSide(color: AppColors.border),
+        ),
+      ),
+      child: SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(22, 12, 22, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: AppColors.border,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 18),
+              Text(
+                'Stage ${items.length} High-Confidence Junk?',
+                style: const TextStyle(
+                  fontSize: 19,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: -0.3,
+                  color: AppColors.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 6),
+              Text(
+                '$formatted will be staged safely in your Trash Tray. '
+                'Nothing is deleted until you confirm Android\'s Recycle Bin prompt.',
+                style: const TextStyle(
+                  fontSize: 13.5,
+                  height: 1.4,
+                  color: AppColors.textSecondary,
+                ),
+              ),
+              const SizedBox(height: 16),
+              SizedBox(
+                height: 64,
+                child: ListView.separated(
+                  scrollDirection: Axis.horizontal,
+                  itemCount: preview.length,
+                  separatorBuilder: (_, _) => const SizedBox(width: 8),
+                  itemBuilder: (context, index) {
+                    final item = preview[index];
+                    final bytes = thumbnailCache.getCached(item.id);
+                    return ClipRRect(
+                      borderRadius: BorderRadius.circular(12),
+                      child: SizedBox(
+                        width: 56,
+                        height: 64,
+                        child: bytes != null
+                            ? Image.memory(bytes, fit: BoxFit.cover)
+                            : const ColoredBox(
+                                color: AppColors.surfaceElevated,
+                                child: Icon(
+                                  Icons.photo_outlined,
+                                  size: 20,
+                                  color: AppColors.textMuted,
+                                ),
+                              ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              const SizedBox(height: 20),
+              SizedBox(
+                height: 50,
+                child: ElevatedButton(
+                  onPressed: () => Navigator.of(context).pop(true),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: AppColors.trash,
+                    foregroundColor: AppColors.textPrimary,
+                    elevation: 0,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(25),
+                    ),
+                    textStyle: const TextStyle(
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  child: Text('Stage ${items.length} Items in Trash Tray'),
+                ),
+              ),
+              const SizedBox(height: 8),
+              TextButton(
+                onPressed: () => Navigator.of(context).pop(false),
+                child: const Text(
+                  'Cancel',
+                  style: TextStyle(color: AppColors.textSecondary),
                 ),
               ),
             ],

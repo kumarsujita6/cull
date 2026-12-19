@@ -9,6 +9,11 @@ import '../../data/models/review_status.dart';
 import '../../data/models/session_summary.dart';
 import '../../data/repositories/gallery_repository.dart';
 import '../../data/repositories/review_database.dart';
+import '../../intelligence/math/burst_clusterer.dart';
+import '../../intelligence/models/analysis_result.dart';
+import '../../intelligence/models/tier2_signals.dart';
+import '../../intelligence/workers/gallery_indexer.dart';
+import '../../intelligence/workers/ml_signal_provider.dart';
 
 final galleryRepositoryProvider = Provider<GalleryRepository>(
   (ref) => PhotoManagerGalleryRepository(),
@@ -17,6 +22,23 @@ final galleryRepositoryProvider = Provider<GalleryRepository>(
 final reviewStoreProvider = Provider<ReviewStore>(
   (ref) => ReviewDatabase(),
 );
+
+final mlSignalProvider = Provider<MlSignalProvider>((ref) {
+  final provider = MlKitSignalProvider(ref.watch(galleryRepositoryProvider));
+  ref.onDispose(() {
+    unawaited(provider.dispose());
+  });
+  return provider;
+});
+
+final galleryIndexerProvider = Provider<GalleryIndexer>((ref) {
+  final indexer = GalleryIndexer(
+    gallery: ref.watch(galleryRepositoryProvider),
+    store: ref.watch(reviewStoreProvider),
+  );
+  ref.onDispose(indexer.cancel);
+  return indexer;
+});
 
 final thumbnailCacheProvider = Provider<ThumbnailCache>((ref) {
   final cache = ThumbnailCache(ref.watch(galleryRepositoryProvider));
@@ -27,6 +49,11 @@ final thumbnailCacheProvider = Provider<ThumbnailCache>((ref) {
 final deckControllerProvider = NotifierProvider<DeckController, DeckState>(
   DeckController.new,
 );
+
+enum DeckSortMode {
+  smartPurge,
+  newestFirst,
+}
 
 /// In-memory bounded LRU thumbnail cache with request deduplication.
 class ThumbnailCache {
@@ -144,6 +171,10 @@ class DeckState {
     this.trashTray = const <MediaItem>[],
     this.undoStack = const <SwipeHistoryEntry>[],
     this.lifetimeStats = LifetimeStats.empty,
+    this.sortMode = DeckSortMode.smartPurge,
+    this.smartMlBoostEnabled = true,
+    this.indexingProgress = IndexingProgress.idle,
+    this.indexedPhotoCount = 0,
     this.errorMessage,
   });
 
@@ -159,6 +190,10 @@ class DeckState {
   final List<MediaItem> trashTray;
   final List<SwipeHistoryEntry> undoStack;
   final LifetimeStats lifetimeStats;
+  final DeckSortMode sortMode;
+  final bool smartMlBoostEnabled;
+  final IndexingProgress indexingProgress;
+  final int indexedPhotoCount;
   final String? errorMessage;
 
   MediaItem? get currentCard => deck.isEmpty ? null : deck.first;
@@ -169,6 +204,17 @@ class DeckState {
       trashTray.fold<int>(0, (sum, item) => sum + item.sizeBytes);
 
   bool get canUndo => undoStack.isNotEmpty;
+
+  List<MediaItem> get highConfidenceJunkItems => deck
+      .where((item) => (item.analysis?.cullScore ?? 0) >= 80)
+      .toList(growable: false);
+
+  int get quickSweepCount => highConfidenceJunkItems.length;
+
+  int get quickSweepBytes =>
+      highConfidenceJunkItems.fold<int>(0, (sum, item) => sum + item.sizeBytes);
+
+  bool get canQuickSweep => quickSweepCount >= 3;
 
   DeckState copyWith({
     GalleryPermissionStatus? permissionStatus,
@@ -184,6 +230,10 @@ class DeckState {
     List<MediaItem>? trashTray,
     List<SwipeHistoryEntry>? undoStack,
     LifetimeStats? lifetimeStats,
+    DeckSortMode? sortMode,
+    bool? smartMlBoostEnabled,
+    IndexingProgress? indexingProgress,
+    int? indexedPhotoCount,
     String? errorMessage,
     bool clearError = false,
   }) {
@@ -202,6 +252,10 @@ class DeckState {
       trashTray: trashTray ?? this.trashTray,
       undoStack: undoStack ?? this.undoStack,
       lifetimeStats: lifetimeStats ?? this.lifetimeStats,
+      sortMode: sortMode ?? this.sortMode,
+      smartMlBoostEnabled: smartMlBoostEnabled ?? this.smartMlBoostEnabled,
+      indexingProgress: indexingProgress ?? this.indexingProgress,
+      indexedPhotoCount: indexedPhotoCount ?? this.indexedPhotoCount,
       errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
     );
   }
@@ -211,18 +265,32 @@ class DeckController extends Notifier<DeckState> {
   static const int _pageSize = 60;
   static const int _minInitialBuffer = 20;
   static const int _prefetchThreshold = 15;
+  static const int _tier2LookaheadCount = 25;
 
   late GalleryRepository _gallery;
   late ReviewStore _store;
+  late GalleryIndexer _indexer;
+  late MlSignalProvider _mlProvider;
 
   int _nextPage = 0;
   int _loadGeneration = 0;
+  int _tier2Generation = 0;
+  Future<void>? _tier2InFlight;
   Future<void> _dbChain = Future<void>.value();
 
   @override
   DeckState build() {
     _gallery = ref.watch(galleryRepositoryProvider);
     _store = ref.watch(reviewStoreProvider);
+    _indexer = ref.watch(galleryIndexerProvider);
+    _mlProvider = ref.watch(mlSignalProvider);
+
+    ref.onDispose(() {
+      _loadGeneration += 1;
+      _tier2Generation += 1;
+      _indexer.cancel();
+    });
+
     return const DeckState();
   }
 
@@ -249,15 +317,23 @@ class DeckController extends Notifier<DeckState> {
   Future<void> initialize() async {
     state = state.copyWith(isInitializing: true, clearError: true);
     try {
-      final results = await Future.wait<Object>(<Future<Object>>[
+      final results = await Future.wait<Object?>(<Future<Object?>>[
         _gallery.getPermissionStatus(),
         _store.getLifetimeStats(),
+        _store.getPreference(ReviewDatabase.prefSmartMlBoost),
+        _store.getIndexedAnalysisCount(),
       ]);
-      final permission = results[0] as GalleryPermissionStatus;
-      final stats = results[1] as LifetimeStats;
+      final permission = results[0]! as GalleryPermissionStatus;
+      final stats = results[1]! as LifetimeStats;
+      final mlPref = results[2] as String?;
+      final indexedCount = (results[3] as int?) ?? 0;
+      final mlEnabled = mlPref == null ? true : mlPref != 'false';
+
       state = state.copyWith(
         permissionStatus: permission,
         lifetimeStats: stats,
+        smartMlBoostEnabled: mlEnabled,
+        indexedPhotoCount: indexedCount,
         isInitializing: false,
       );
       if (permission.hasMediaAccess) {
@@ -351,6 +427,9 @@ class DeckController extends Notifier<DeckState> {
 
   Future<void> selectAlbum(MediaAlbum album) async {
     final generation = ++_loadGeneration;
+    _tier2Generation += 1;
+    _tier2InFlight = null;
+    _indexer.cancel();
     _nextPage = 0;
 
     state = state.copyWith(
@@ -360,6 +439,7 @@ class DeckController extends Notifier<DeckState> {
       hasMorePages: true,
       isLoadingAlbum: true,
       isLoadingMore: false,
+      indexingProgress: IndexingProgress.idle,
       clearError: true,
     );
 
@@ -392,11 +472,31 @@ class DeckController extends Notifier<DeckState> {
         return;
       }
 
+      final cachedAnalyses = await _store.getAnalysesForIds(
+        loaded.map((item) => item.id),
+      );
+      if (generation != _loadGeneration) {
+        return;
+      }
+
+      final hydrated = loaded.map((item) {
+        final analysis = cachedAnalyses[item.id];
+        if (analysis != null && analysis.modifiedAt == item.modifiedAtMs) {
+          return item.copyWith(analysis: analysis);
+        }
+        return item;
+      }).toList();
+
+      final sorted = _sortDeck(hydrated, state.sortMode);
+
       state = state.copyWith(
-        deck: loaded,
+        deck: sorted,
         hasMorePages: hasMore,
         isLoadingAlbum: false,
       );
+
+      _startBackgroundIndexing(sorted, generation);
+      unawaited(enrichUpcomingTier2());
     } catch (_) {
       if (generation != _loadGeneration) {
         return;
@@ -407,6 +507,307 @@ class DeckController extends Notifier<DeckState> {
         errorMessage: 'Failed to load photos from ${album.displayName}.',
       );
     }
+  }
+
+  void _startBackgroundIndexing(List<MediaItem> items, int generation) {
+    if (items.isEmpty) {
+      return;
+    }
+    unawaited(
+      _indexer.indexItems(
+        items: items,
+        onProgress: (progress) {
+          if (generation != _loadGeneration) {
+            return;
+          }
+          state = state.copyWith(indexingProgress: progress);
+        },
+        onBatchUpdated: (analyses) {
+          if (generation != _loadGeneration) {
+            return;
+          }
+          _applyAnalysisUpdates(analyses);
+        },
+      ),
+    );
+  }
+
+  void _applyAnalysisUpdates(
+    Map<String, AnalysisResult> updates, {
+    bool preserveTopCard = true,
+  }) {
+    if (updates.isEmpty) {
+      return;
+    }
+
+    final updatedDeck = state.deck.map((item) {
+      final analysis = updates[item.id];
+      return analysis != null ? item.copyWith(analysis: analysis) : item;
+    }).toList();
+
+    final List<MediaItem> nextDeck;
+    if (preserveTopCard && updatedDeck.length > 1) {
+      nextDeck = <MediaItem>[
+        updatedDeck.first,
+        ..._sortDeck(updatedDeck.sublist(1), state.sortMode),
+      ];
+    } else if (!preserveTopCard) {
+      nextDeck = _sortDeck(updatedDeck, state.sortMode);
+    } else {
+      nextDeck = updatedDeck;
+    }
+
+    state = state.copyWith(deck: nextDeck);
+    unawaited(_refreshIndexedCount());
+    unawaited(enrichUpcomingTier2());
+  }
+
+  Future<void> _refreshIndexedCount() async {
+    try {
+      final count = await _store.getIndexedAnalysisCount();
+      state = state.copyWith(indexedPhotoCount: count);
+    } catch (_) {
+      // Non-critical display metric.
+    }
+  }
+
+  /// Lazily runs Tier 2 ML Kit signals on the next 25 unreviewed cards.
+  Future<void> enrichUpcomingTier2() {
+    if (!state.smartMlBoostEnabled || state.deck.isEmpty) {
+      return Future<void>.value();
+    }
+    final active = _tier2InFlight;
+    if (active != null) {
+      return active;
+    }
+
+    final generation = _tier2Generation;
+    final future = _runTier2Lookahead(generation);
+    _tier2InFlight = future;
+    return future.whenComplete(() {
+      if (identical(_tier2InFlight, future)) {
+        _tier2InFlight = null;
+      }
+    });
+  }
+
+  Future<void> _runTier2Lookahead(int generation) async {
+    final candidates = state.deck
+        .take(_tier2LookaheadCount)
+        .where(
+          (item) => item.analysis != null && item.analysis!.tierCompleted < 2,
+        )
+        .toList(growable: false);
+
+    for (final item in candidates) {
+      if (generation != _tier2Generation || !state.smartMlBoostEnabled) {
+        break;
+      }
+      final existing = item.analysis;
+      if (existing == null || existing.tierCompleted >= 2) {
+        continue;
+      }
+
+      final signals = await _mlProvider.analyze(
+        item,
+        stdLuma: existing.stdLuma,
+      );
+      if (generation != _tier2Generation || !state.smartMlBoostEnabled) {
+        break;
+      }
+
+      final merged = GalleryIndexer.mergeTier2Signals(
+        item: item,
+        existing: existing,
+        signals: signals,
+        now: DateTime.now(),
+      );
+
+      final updatedMap = <String, AnalysisResult>{item.id: merged};
+      final burstUpdates = _reclusterBurstGroupIfNeeded(item, merged);
+      updatedMap.addAll(burstUpdates);
+
+      await _enqueueDb(
+        () => _store.upsertAnalysisBatch(updatedMap.values.toList()),
+      );
+
+      if (generation != _tier2Generation) {
+        break;
+      }
+      final updatedDeck = state.deck.map((deckItem) {
+        final nextAnalysis = updatedMap[deckItem.id];
+        return nextAnalysis != null
+            ? deckItem.copyWith(analysis: nextAnalysis)
+            : deckItem;
+      }).toList();
+      final nextDeck = updatedDeck.length > 1
+          ? <MediaItem>[
+              updatedDeck.first,
+              ..._sortDeck(updatedDeck.sublist(1), state.sortMode),
+            ]
+          : updatedDeck;
+      state = state.copyWith(deck: nextDeck);
+    }
+  }
+
+  Map<String, AnalysisResult> _reclusterBurstGroupIfNeeded(
+    MediaItem updatedItem,
+    AnalysisResult updatedAnalysis,
+  ) {
+    final groupId = updatedAnalysis.burstGroupId;
+    if (groupId == null) {
+      return const <String, AnalysisResult>{};
+    }
+
+    final groupItems = state.deck.where((entry) {
+      if (entry.id == updatedItem.id) {
+        return true;
+      }
+      return entry.analysis?.burstGroupId == groupId;
+    }).toList();
+
+    if (groupItems.length < 2) {
+      return const <String, AnalysisResult>{};
+    }
+
+    final candidates = <ClusterCandidate>[];
+    final itemById = <String, MediaItem>{};
+    final analysisById = <String, AnalysisResult>{};
+
+    for (final entry in groupItems) {
+      final analysis =
+          entry.id == updatedItem.id ? updatedAnalysis : entry.analysis!;
+      itemById[entry.id] = entry;
+      analysisById[entry.id] = analysis;
+      candidates.add(
+        ClusterCandidate(
+          id: entry.id,
+          dHash: analysis.dHash,
+          createdAtMs: entry.createdAt.millisecondsSinceEpoch,
+          width: entry.width,
+          height: entry.height,
+          laplacianVar: analysis.laplacianVar,
+          eyesOpenProb: analysis.eyesOpenProb,
+          smileProb: analysis.smileProb,
+        ),
+      );
+    }
+
+    final assignments = BurstClusterer.cluster(candidates);
+    final updates = <String, AnalysisResult>{};
+    final now = DateTime.now();
+
+    for (final entry in assignments.entries) {
+      final id = entry.key;
+      final assignment = entry.value;
+      final base = analysisById[id]!;
+      if (base.isBurstBest == assignment.isBurstBest &&
+          base.isDuplicate == assignment.isDuplicate) {
+        continue;
+      }
+      final item = itemById[id]!;
+      final rescored = GalleryIndexer.mergeTier2Signals(
+        item: item,
+        existing: base.copyWith(
+          burstGroupId: assignment.burstGroupId,
+          clearBurstGroupId: assignment.burstGroupId == null,
+          isBurstBest: assignment.isBurstBest,
+          isDuplicate: assignment.isDuplicate,
+        ),
+        signals: base.toTier2Signals(),
+        now: now,
+      );
+      updates[id] = rescored.copyWith(tierCompleted: base.tierCompleted);
+    }
+
+    return updates;
+  }
+
+  void setSortMode(DeckSortMode mode) {
+    if (state.sortMode == mode) {
+      return;
+    }
+    state = state.copyWith(
+      sortMode: mode,
+      deck: _sortDeck(state.deck, mode),
+    );
+    unawaited(enrichUpcomingTier2());
+  }
+
+  void toggleSortMode() {
+    final next = state.sortMode == DeckSortMode.smartPurge
+        ? DeckSortMode.newestFirst
+        : DeckSortMode.smartPurge;
+    setSortMode(next);
+  }
+
+  Future<void> setSmartMlBoost(bool enabled) async {
+    if (!enabled) {
+      _tier2Generation += 1;
+      _tier2InFlight = null;
+    }
+    state = state.copyWith(smartMlBoostEnabled: enabled);
+    await _enqueueDb(
+      () => _store.setPreference(
+        ReviewDatabase.prefSmartMlBoost,
+        enabled ? 'true' : 'false',
+      ),
+    );
+    if (enabled) {
+      unawaited(enrichUpcomingTier2());
+    }
+  }
+
+  /// Clears ONLY media_analysis and re-indexes the current album without touching reviewed history.
+  Future<void> reindexGalleryAnalysis() async {
+    _tier2Generation += 1;
+    _tier2InFlight = null;
+    _indexer.cancel();
+    await _enqueueDb(_store.clearMediaAnalysis);
+
+    final clearedDeck = state.deck
+        .map((item) => item.copyWith(clearAnalysis: true))
+        .toList();
+    state = state.copyWith(
+      deck: _sortDeck(clearedDeck, state.sortMode),
+      indexedPhotoCount: 0,
+      indexingProgress: IndexingProgress.idle,
+    );
+
+    _startBackgroundIndexing(state.deck, _loadGeneration);
+  }
+
+  /// Safely stages all high-confidence junk (cullScore >= 80) into the Trash Tray.
+  /// NEVER triggers OS deletion directly.
+  List<MediaItem> quickSweepStageJunk() {
+    final junkItems = state.highConfidenceJunkItems;
+    if (junkItems.isEmpty) {
+      return const <MediaItem>[];
+    }
+    final junkIds = junkItems.map((item) => item.id).toSet();
+    final nextDeck = state.deck
+        .where((item) => !junkIds.contains(item.id))
+        .toList();
+    final nextTray = _sortedNewestFirst(<MediaItem>[
+      ...state.trashTray.where((existing) => !junkIds.contains(existing.id)),
+      ...junkItems,
+    ]);
+    final addedUndoEntries = junkItems.reversed.map(
+      (item) => SwipeHistoryEntry(item: item, action: SwipeActionType.trash),
+    );
+    final nextUndo = <SwipeHistoryEntry>[
+      ...state.undoStack,
+      ...addedUndoEntries,
+    ];
+
+    state = state.copyWith(
+      deck: nextDeck,
+      trashTray: nextTray,
+      undoStack: nextUndo,
+    );
+    unawaited(loadMoreIfNeeded());
+    unawaited(enrichUpcomingTier2());
+    return junkItems;
   }
 
   Future<Set<String>> _loadExcludedIds() async {
@@ -461,11 +862,37 @@ class DeckController extends Notifier<DeckState> {
         return;
       }
 
+      final cachedAnalyses = await _store.getAnalysesForIds(
+        appended.map((item) => item.id),
+      );
+      if (generation != _loadGeneration) {
+        return;
+      }
+
+      final hydrated = appended.map((item) {
+        final analysis = cachedAnalyses[item.id];
+        if (analysis != null && analysis.modifiedAt == item.modifiedAtMs) {
+          return item.copyWith(analysis: analysis);
+        }
+        return item;
+      }).toList();
+
+      final combined = <MediaItem>[...state.deck, ...hydrated];
+      final nextDeck = combined.length > 1
+          ? <MediaItem>[
+              combined.first,
+              ..._sortDeck(combined.sublist(1), state.sortMode),
+            ]
+          : combined;
+
       state = state.copyWith(
-        deck: <MediaItem>[...state.deck, ...appended],
+        deck: nextDeck,
         hasMorePages: hasMore,
         isLoadingMore: false,
       );
+
+      _startBackgroundIndexing(nextDeck, generation);
+      unawaited(enrichUpcomingTier2());
     } catch (_) {
       if (generation != _loadGeneration) {
         return;
@@ -481,12 +908,10 @@ class DeckController extends Notifier<DeckState> {
     }
     final item = state.deck.first;
     final nextDeck = state.deck.sublist(1);
-    final nextTray = _sortedNewestFirst(
-      <MediaItem>[
-        ...state.trashTray.where((existing) => existing.id != item.id),
-        item,
-      ],
-    );
+    final nextTray = _sortedNewestFirst(<MediaItem>[
+      ...state.trashTray.where((existing) => existing.id != item.id),
+      item,
+    ]);
     final nextUndo = <SwipeHistoryEntry>[
       ...state.undoStack,
       SwipeHistoryEntry(item: item, action: SwipeActionType.trash),
@@ -498,6 +923,7 @@ class DeckController extends Notifier<DeckState> {
       undoStack: nextUndo,
     );
     unawaited(loadMoreIfNeeded());
+    unawaited(enrichUpcomingTier2());
     return item;
   }
 
@@ -522,6 +948,7 @@ class DeckController extends Notifier<DeckState> {
       () => _store.markMedia(item.id, ReviewStatus.kept, item.sizeBytes),
     );
     unawaited(loadMoreIfNeeded());
+    unawaited(enrichUpcomingTier2());
     return item;
   }
 
@@ -541,6 +968,7 @@ class DeckController extends Notifier<DeckState> {
       deck: nextDeck,
       undoStack: nextUndo,
     );
+    unawaited(enrichUpcomingTier2());
     return item;
   }
 
@@ -705,9 +1133,9 @@ class DeckController extends Notifier<DeckState> {
     );
 
     final decrementedAlbums = state.albums.map((album) {
-      final matching = trashedItems.where(
-        (item) => album.isAll || item.albumId == album.id,
-      ).length;
+      final matching = trashedItems
+          .where((item) => album.isAll || item.albumId == album.id)
+          .length;
       if (matching == 0) {
         return album;
       }
@@ -756,15 +1184,49 @@ class DeckController extends Notifier<DeckState> {
     }
   }
 
-  static List<MediaItem> _sortedNewestFirst(List<MediaItem> items) {
+  static List<MediaItem> _sortDeck(
+    List<MediaItem> items,
+    DeckSortMode mode,
+  ) {
     final copy = List<MediaItem>.of(items);
+    if (mode == DeckSortMode.newestFirst) {
+      copy.sort(_compareNewestFirst);
+      return copy;
+    }
+
     copy.sort((a, b) {
-      final dateCompare = b.createdAt.compareTo(a.createdAt);
-      if (dateCompare != 0) {
-        return dateCompare;
+      final scoreA = a.analysis?.cullScore ?? 50;
+      final scoreB = b.analysis?.cullScore ?? 50;
+      final scoreCompare = scoreB.compareTo(scoreA);
+      if (scoreCompare != 0) {
+        return scoreCompare;
       }
-      return b.id.compareTo(a.id);
+      return _compareNewestFirst(a, b);
     });
     return copy;
+  }
+
+  static List<MediaItem> _sortedNewestFirst(List<MediaItem> items) {
+    final copy = List<MediaItem>.of(items)..sort(_compareNewestFirst);
+    return copy;
+  }
+
+  static int _compareNewestFirst(MediaItem a, MediaItem b) {
+    final dateCompare = b.createdAt.compareTo(a.createdAt);
+    if (dateCompare != 0) {
+      return dateCompare;
+    }
+    return b.id.compareTo(a.id);
+  }
+}
+
+extension on AnalysisResult {
+  Tier2Signals toTier2Signals() {
+    return Tier2Signals(
+      faceCount: faceCount,
+      eyesOpenProb: eyesOpenProb,
+      smileProb: smileProb,
+      ocrCategory: ocrCategory,
+    );
   }
 }

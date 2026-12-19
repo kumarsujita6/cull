@@ -29,7 +29,7 @@ void main() {
         sizeBytes: (4.2 * 1024 * 1024).round(),
         width: 4000,
         height: 3000,
-        createdAt: DateTime(2026, 12, 18),
+        createdAt: DateTime(2026, 12, 19),
         albumId: 'all',
       ),
       MediaItem(
@@ -37,7 +37,7 @@ void main() {
         sizeBytes: (2.0 * 1024 * 1024).round(),
         width: 1920,
         height: 1080,
-        createdAt: DateTime(2026, 12, 19),
+        createdAt: DateTime(2026, 12, 18),
         albumId: 'all',
       ),
     ];
@@ -52,6 +52,10 @@ void main() {
       overrides: [
         galleryRepositoryProvider.overrideWithValue(gallery),
         reviewStoreProvider.overrideWithValue(store),
+        mlSignalProvider.overrideWithValue(FakeMlSignalProvider()),
+        galleryIndexerProvider.overrideWithValue(
+          createNoopIndexer(gallery: gallery, store: store),
+        ),
       ],
     );
     addTearDown(container.dispose);
@@ -70,7 +74,7 @@ void main() {
     await tester.pumpAndSettle();
 
     // First card metadata & initial HUD state.
-    expect(find.textContaining('Dec 18, 2026'), findsOneWidget);
+    expect(find.textContaining('Dec 19, 2026'), findsOneWidget);
     expect(find.textContaining('4000x3000'), findsOneWidget);
     expect(find.textContaining('4.2 MB'), findsOneWidget);
     expect(find.text('0'), findsOneWidget);
@@ -81,7 +85,7 @@ void main() {
 
     expect(find.text('1'), findsOneWidget);
     expect(find.textContaining('4.2 MB staged'), findsOneWidget);
-    expect(find.textContaining('Dec 19, 2026'), findsOneWidget);
+    expect(find.textContaining('Dec 18, 2026'), findsOneWidget);
     expect(find.textContaining('1920x1080'), findsOneWidget);
 
     // Tap Keep button -> deck clears and celebration state shows.
@@ -106,6 +110,6 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('0'), findsOneWidget);
-    expect(find.textContaining('Dec 18, 2026'), findsOneWidget);
+    expect(find.textContaining('Dec 19, 2026'), findsOneWidget);
   });
 }
